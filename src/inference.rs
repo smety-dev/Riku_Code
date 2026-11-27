@@ -104,6 +104,7 @@ impl Request {
             Backend::Native => {
                 let mut body = json!({"model":self.model,"messages":messages,"stream":true,"max_tokens":1024});
                 if self.managed.is_some() {
+                    body["stream_options"] = json!({"include_usage": true});
                     let budget = self.reasoning.native_budget(&self.prompt);
                     body["chat_template_kwargs"] = json!({"enable_thinking": budget > 0});
                     if budget > 0 {
@@ -135,11 +136,61 @@ impl FinishReason {
     }
 }
 
+/// Optional, backend-reported totals for a single generation. Output tokens
+/// may include reasoning and are not a count of visible answer tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TokenMetrics {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub generation_tps: Option<f64>,
+}
+
+impl TokenMetrics {
+    fn from_event(backend: Backend, value: &Value) -> Self {
+        let (input_tokens, output_tokens, generation_tps) = match backend {
+            Backend::Native => (
+                value["usage"]["prompt_tokens"].as_u64(),
+                value["usage"]["completion_tokens"].as_u64(),
+                value["timings"]["predicted_per_second"].as_f64(),
+            ),
+            Backend::Ollama if value["done"] == true => {
+                let output = value["eval_count"].as_u64();
+                let duration_ns = value["eval_duration"].as_u64();
+                let rate = match (output, duration_ns) {
+                    (Some(count), Some(ns)) if ns > 0 => Some(count as f64 * 1_000_000_000.0 / ns as f64),
+                    _ => None,
+                };
+                (value["prompt_eval_count"].as_u64(), output, rate)
+            }
+            Backend::Ollama => return Self::default(),
+        };
+        Self {
+            input_tokens,
+            output_tokens,
+            generation_tps: generation_tps.filter(|rate| rate.is_finite() && *rate >= 0.0),
+        }
+    }
+
+    pub fn merge(&mut self, newer: Self) {
+        self.input_tokens = newer.input_tokens.or(self.input_tokens);
+        self.output_tokens = newer.output_tokens.or(self.output_tokens);
+        self.generation_tps = newer.generation_tps.or(self.generation_tps);
+    }
+
+    pub fn summary(self) -> String {
+        let tokens = |count: Option<u64>| count.map_or_else(|| "unavailable".into(), |n| n.to_string());
+        let rate = self.generation_tps.map_or_else(|| "unavailable".into(), |n| format!("{n:.2} tok/s"));
+        format!("Backend metrics: input {} tokens · generated {} tokens (includes reasoning if present) · rate {}",
+            tokens(self.input_tokens), tokens(self.output_tokens), rate)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Update {
     Text(String),
     Reasoning(String),
     Finish(FinishReason),
+    Metrics(TokenMetrics),
     Done,
     Cancelled,
     Error(String),
@@ -239,6 +290,12 @@ fn decode(backend: Backend, line: &str) -> Result<Vec<Update>, String> {
     }
     if let Some(text) = part["content"].as_str().filter(|s| !s.is_empty()) {
         updates.push(Update::Text(clean(text)));
+    }
+    // Native usage can arrive in a final SSE event with an empty choices
+    // array. Ollama reports counters and nanosecond durations on done.
+    let metrics = TokenMetrics::from_event(backend, &value);
+    if metrics != TokenMetrics::default() {
+        updates.push(Update::Metrics(metrics));
     }
     match backend {
         Backend::Native => {
@@ -378,6 +435,7 @@ mod tests {
             history: vec![],
             prompt: "ahoj riku jak se mas".into(),
         };
+        assert_eq!(req.body()["stream_options"]["include_usage"], true);
         assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
         req.prompt = "Napiš jednoduchý Python skript, který sečte dvě čísla.".into();
         assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
@@ -392,6 +450,7 @@ mod tests {
         assert_eq!(req.body()["reasoning_budget_tokens"], 256);
         req.managed = None;
         assert!(req.body().get("chat_template_kwargs").is_none());
+        assert!(req.body().get("stream_options").is_none());
     }
 
     #[test]
@@ -429,6 +488,41 @@ mod tests {
     fn ollama_reasoning_and_completion() {
         assert_eq!(decode(Backend::Ollama, r#"{"message":{"thinking":"check","content":"ok"},"done":true}"#).unwrap(),
             vec![Update::Reasoning("check".into()), Update::Text("ok".into()), Update::Done]);
+    }
+
+    #[test]
+    fn native_metrics_accept_usage_only_final_chunk() {
+        assert_eq!(decode(Backend::Native,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40},"timings":{"predicted_per_second":5.25}}"#).unwrap(),
+            vec![Update::Metrics(TokenMetrics {
+                input_tokens: Some(100), output_tokens: Some(40), generation_tps: Some(5.25),
+            })]);
+    }
+
+    #[test]
+    fn ollama_metrics_precede_done_and_use_nanoseconds() {
+        assert_eq!(decode(Backend::Ollama,
+            r#"{"done":true,"done_reason":"stop","prompt_eval_count":15,"eval_count":20,"eval_duration":4000000000}"#).unwrap(),
+            vec![Update::Metrics(TokenMetrics {
+                input_tokens: Some(15), output_tokens: Some(20), generation_tps: Some(5.0),
+            }), Update::Finish(FinishReason::Stop), Update::Done]);
+    }
+
+    #[test]
+    fn missing_or_invalid_metrics_are_not_invented() {
+        assert_eq!(TokenMetrics::from_event(Backend::Native,
+            &json!({"usage":{"prompt_tokens":-1,"completion_tokens":"10"},"timings":{"predicted_per_second":-4}})),
+            TokenMetrics::default());
+        assert_eq!(TokenMetrics::from_event(Backend::Ollama,
+            &json!({"done":true,"eval_count":12,"eval_duration":0})),
+            TokenMetrics { output_tokens: Some(12), ..TokenMetrics::default() });
+        assert_eq!(TokenMetrics::from_event(Backend::Ollama,
+            &json!({"done":false,"eval_count":12,"eval_duration":100})), TokenMetrics::default());
+        let mut metrics = TokenMetrics { input_tokens: Some(80), ..TokenMetrics::default() };
+        metrics.merge(TokenMetrics { output_tokens: Some(12), ..TokenMetrics::default() });
+        assert_eq!(metrics.input_tokens, Some(80));
+        assert_eq!(metrics.output_tokens, Some(12));
+        assert!(metrics.summary().contains("rate unavailable"));
     }
 
     #[test]

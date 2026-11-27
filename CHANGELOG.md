@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Display backend-reported input/output token totals and generation speed for managed llama.cpp and Ollama, with explicit unavailable values and no character-based estimates.
+
 - Add per-request Auto, Fast and Deep reasoning controls for managed llama.cpp. Hide retained reasoning by default with a transcript visibility command.
 - Report length limits, empty final answers and cancellation separately from successful responses. Show local startup and first-output, first-answer and total response timings.
 - Run a bounded Windows runtime preflight before loading a model and report an access-violation hint. Explain model-download timeouts and verified retries.

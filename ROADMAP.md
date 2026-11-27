@@ -19,7 +19,7 @@
 
 ## Next stages
 
-1. Replace provisional HTTP transport if needed; validate the authenticated loopback flow and Windows Job Object on supported hardware, extend diagnostics, broaden model/runtime downloads and add measurable token and latency statistics. Preserve optional Ollama support.
+1. Replace provisional HTTP transport if needed; validate the authenticated loopback flow and Windows Job Object on supported hardware, extend diagnostics, broaden model/runtime downloads and verify backend-reported token and latency statistics on physical hardware. Preserve optional Ollama support.
 2. Hardware and model manager: detect CPU, available RAM and GPU/VRAM where reliably available; recommend and benchmark models; manual overrides. Verify supported model licenses, checksums and engine binaries. No unapproved downloads.
 3. Project workspace and safe file tools: explicit root, read-only plan mode, reviewable diffs and approval mode. Block unintended writes outside the project, including symlink and junction escapes.
 4. Git and GitHub: branch/diff/commit flows, explicit confirmation for remote writes, credential handling through approved mechanisms.
