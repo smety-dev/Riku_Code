@@ -37,6 +37,14 @@ At startup, Riku reads the settings and checks that the saved model path exists.
 
 An invalid or unsupported settings file is kept intact and defaults are used. `/settings reset` explicitly replaces the file with defaults and clears the model selection without deleting model files. If the executable folder is read-only, settings still work for the session and a failed save leaves existing settings in place.
 
+## Hardware and managed runtimes
+
+`/hardware` scans the hardware in the background. On Windows it reports CPU identity and topology, available and total RAM, DXGI adapters and their dedicated video memory and shared system-memory limit. Direct3D 12 creation and UMA classification are reported when verified. Shared memory is excluded from dedicated capacity recommendations, and reported capacity does not measure free VRAM.
+
+`/engine auto` recommends a CPU context size and generation thread count using available RAM, selected file size where known, and a reserve for the runtime and context. The default is conservative on an 8 GB machine. Override with `/engine ctx N`, `/engine gpu N` and `/engine threads N`. Runtime selection and thread overrides are session-only. Fit estimates depend on the model, context, runtime and current memory use.
+
+`/runtime` lists local candidates, the current session selection and the running managed-engine status. The bundled CPU runtime remains the default. For a trusted local llama.cpp build use `/runtime cuda [PATH]`, `/runtime vulkan [PATH]` or `/runtime hip [PATH]`. Without a path, Riku looks for a complete distribution in `engine-cuda`, `engine-vulkan` or `engine-hip`, respectively, beside the executable. Provide the appropriate build and drivers separately. Riku downloads no runtime. For an accelerated launch set a conservative nonzero `/engine gpu N`, then explicitly run `/engine start`. Riku requires the selected runtime's bounded device probe to return a matching device and falls back to the bundled CPU runtime if validation fails. Use `/runtime cpu` to select CPU explicitly. A successful probe establishes device availability. Riku confirms offload only when the runtime reports offloaded layers during model load. A failure after actual model loading begins needs an explicit retry, for example with CPU or fewer layers. External llama.cpp and Ollama keep their own runtime settings.
+
 ## Local chat preview
 
 Use a managed native server or start an existing local server before sending a prompt. No model or runtime is downloaded automatically at startup. The Windows preview uses the system curl.exe, fixed loopback HTTP endpoints, no proxy and JSON request bodies. It does not send prompts to external AI services.
@@ -62,7 +70,7 @@ Ahoj
 
 Wait until the authenticated server reports ready, then type a prompt. The managed engine requires a compatible llama.cpp build supporting `LLAMA_API_KEY`. Riku generates a fresh key at each launch and checks that the model-list API rejects unauthenticated requests and accepts authenticated ones. The public health endpoint carries no prompts. The server stays on loopback and uses model alias `local`. The key stays out of command-line arguments and Riku logs. The loopback connection uses HTTP and is intended for a trusted local machine.
 
-`/engine stop` stops Riku's own process. On Windows, Riku also attaches the server to a kill-on-close Job Object immediately after launch. Riku stops the child if attachment fails. Abrupt termination before attachment has a small race window. Riku does not send the prompt if the managed server is not ready. The process is monitored for exit, not continuously health-checked after startup. On Windows, Riku runs a model-free `llama-server --version` preflight with a five-second timeout before the five-minute model startup window. Exit errors include the process status and whether the server reached readiness. Common Windows loader errors include a targeted hint. The preflight inspects up to 4 KiB of stderr for known Visual C++ DLL names and never displays raw stderr. Full server logs are not captured. `/engine ctx N` accepts 1024–32768 and `/engine gpu N` accepts 0–999 (CPU=0); GPU offload requires a compatible runtime and sufficient VRAM. Default recommendations use available RAM, not GPU detection or a model-fit estimate. `/models` lists up to 50 GGUF files from the folder next to Riku; the model path is still explicitly selected. See Portable settings for the preferences you can save.
+`/engine stop` stops Riku's own process. On Windows, Riku also attaches the server to a kill-on-close Job Object immediately after launch. Riku stops the child if attachment fails. Abrupt termination before attachment has a small race window. Riku does not send the prompt if the managed server is not ready. The process is monitored for exit, not continuously health-checked after startup. On Windows, Riku runs a model-free `llama-server --version` preflight with a five-second timeout before the five-minute model startup window. Exit errors include the process status and whether the server reached readiness. Common Windows loader errors include a targeted hint. The preflight inspects up to 4 KiB of stderr for known Visual C++ DLL names and never displays raw stderr. Full server logs are not captured. `/engine ctx N` accepts 1024–32768 and `/engine gpu N` accepts 0–999 (CPU=0); GPU offload requires a compatible runtime and sufficient VRAM. Default recommendations leave model and runtime memory headroom and keep offload disabled. `/models` lists up to 50 GGUF files from the folder next to Riku; the model path is still explicitly selected. See Portable settings for the preferences you can save.
 
 **External llama.cpp:** alternatively start the server manually on loopback, e.g.:
 
@@ -85,8 +93,8 @@ On that machine, `engine\llama-server.exe --version` exited with `0xC0000005` be
 ### Commands
 
 - /help, /status, /clear, /quit
-- /engine, /engine status, /engine exe PATH, /engine gguf PATH, /engine auto, /engine ctx N, /engine gpu N, /engine start, /engine stop
-- /hardware, /models, /setup, /setup use [PATH], /setup download
+- /engine, /engine status, /engine exe PATH, /engine gguf PATH, /engine auto, /engine ctx N, /engine gpu N, /engine threads N, /engine start, /engine stop
+- /hardware, /runtime, /runtime cpu|cuda|vulkan|hip, /models, /setup, /setup use [PATH], /setup download
 - /settings, /settings save, /settings reset
 - /backend native or /backend ollama
 - /model NAME
@@ -96,4 +104,4 @@ On that machine, `engine\llama-server.exe --version` exited with `0xC0000005` be
 
 ## Design and roadmap
 
-Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. GPU detection, additional model catalog entries, tool execution and Git integration are later milestones. The updated reasoning and completion behavior still needs a manual regression test with a running local model.
+Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. GPU detection, additional model catalog entries, tool execution and Git integration are later milestones. See TEST_RESULTS.md for the owner’s earlier offline tests. The new hardware, runtime-selection and prompt-timing behavior still needs a regression test with a running local model.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add Windows CPU, RAM and DXGI adapter inventory with separate dedicated and shared memory, and conservative model-aware CPU profiles.
+- Select trusted local CUDA, Vulkan or HIP/ROCm runtimes explicitly. Validate devices before launch, fall back to the bundled CPU runtime when validation fails and show runtime-reported offload.
+- Describe the pinned model through a typed catalog. Show backend prompt-processing and cache metrics when available.
+- Fix restored managed-engine status, refine concise bilingual responses and style fenced code in the terminal.
+
 - Save and restore portable model, context, GPU-layer and reasoning preferences explicitly with `/settings save`.
 - Verify an existing catalog model offline with `/setup use [PATH]` and show approximate download percentage, speed and ETA during transfers.
 - Keep Windows source checks automatic, skip Cargo for documentation-only changes and build private previews on manual request.

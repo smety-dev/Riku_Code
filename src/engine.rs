@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::hardware::{Hardware, Profile};
+use crate::{catalog, hardware::{Hardware, Profile}, runtime::{self, Device, Runtime}};
 #[cfg(windows)]
 use crate::engine_job::EngineJob;
 
@@ -25,23 +25,27 @@ pub struct Config {
     pub binary: PathBuf,
     pub model: Option<PathBuf>,
     pub profile: Profile,
+    pub runtime: Runtime,
+    pub threads: u32,
 }
 
 impl Config {
     fn new() -> Self {
-        let root = package_root();
+        let hardware = Hardware::detect();
         Self {
-            binary: root.join("engine").join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }),
+            binary: Runtime::Cpu.bundled_path(&package_root()),
             model: None,
-            profile: Hardware::detect().recommend(),
+            profile: hardware.recommend(catalog::DEFAULT.estimated_bytes),
+            runtime: Runtime::Cpu,
+            threads: hardware.recommended_threads() as u32,
         }
     }
 
     pub fn summary(&self) -> String {
-        format!("Executable: {} | GGUF: {} | context: {} | GPU layers: {}",
-            self.binary.display(),
+        format!("Runtime: {} | executable: {} | GGUF: {} | context: {} | GPU layers: {} | CPU threads: {}",
+            self.runtime.label(), self.binary.display(),
             self.model.as_ref().map_or_else(|| "not selected".into(), |p| p.display().to_string()),
-            self.profile.context, self.profile.gpu_layers)
+            self.profile.context, self.profile.gpu_layers, self.threads)
     }
 
     pub fn set_context(&mut self, value: &str) -> Result<(), String> {
@@ -55,17 +59,21 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(PathBuf, PathBuf), String> {
-        let binary = fs::canonicalize(&self.binary).map_err(|e| format!("Engine executable unavailable: {e}"))?;
-        let expected = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-        if !binary.is_file() || !binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(expected)) {
-            return Err(format!("Choose a trusted {expected} executable."));
-        }
+    fn validate_model(&self) -> Result<PathBuf, String> {
         let model = self.model.as_ref().ok_or("Select a model with /setup use, /setup use PATH, or /engine gguf PATH.")?;
         let model = fs::canonicalize(model).map_err(|e| format!("Model unavailable: {e}"))?;
         validate_gguf(&model)?;
-        Ok((binary, model))
+        Ok(model)
     }
+}
+
+fn validate_runtime(path: &Path) -> Result<PathBuf, String> {
+    let binary = fs::canonicalize(path).map_err(|e| format!("Engine executable unavailable: {e}"))?;
+    let expected = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    if !binary.is_file() || !binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(expected)) {
+        return Err(format!("Choose a trusted {expected} executable."));
+    }
+    Ok(binary)
 }
 
 pub(crate) fn valid_context(value: u32) -> bool { (1024..=32768).contains(&value) }
@@ -121,7 +129,7 @@ pub struct Connection {
 #[derive(PartialEq, Eq)]
 enum State { Stopped, Starting, Ready(Connection), Stopping, Failed }
 
-enum Event { Ready(Connection, Duration), End(Result<(), String>) }
+enum Event { Ready(Connection, Duration, String), Diagnostic(String), End(Result<(), String>) }
 
 struct Task {
     cancel: Arc<AtomicBool>,
@@ -140,11 +148,12 @@ pub struct Manager {
     state: State,
     task: Option<Task>,
     started: Option<Instant>,
+    active_runtime: Option<String>,
 }
 
 impl Manager {
     pub fn new() -> Self {
-        Self { config: Config::new(), state: State::Stopped, task: None, started: None }
+        Self { config: Config::new(), state: State::Stopped, task: None, started: None, active_runtime: None }
     }
 
     pub fn running(&self) -> bool { self.task.is_some() }
@@ -153,11 +162,14 @@ impl Manager {
         if let State::Ready(connection) = &self.state { Some(connection.clone()) } else { None }
     }
 
+    pub fn active_runtime(&self) -> Option<&str> { self.active_runtime.as_deref() }
+
     pub fn status(&self) -> String {
         match &self.state {
             State::Stopped => "Managed engine stopped".into(),
             State::Starting => format!("Loading local model · {}s", self.started.map_or(0, |s| s.elapsed().as_secs())),
-            State::Ready(connection) => format!("Managed engine ready · 127.0.0.1:{}", connection.port),
+            State::Ready(connection) => format!("Managed engine ready · 127.0.0.1:{} · {}", connection.port,
+                self.active_runtime().unwrap_or("runtime unverified")),
             State::Stopping => "Stopping managed engine".into(),
             State::Failed => "Managed engine failed · see transcript".into(),
         }
@@ -183,6 +195,7 @@ impl Manager {
         if let Some(task) = &self.task {
             task.cancel.store(true, Ordering::Relaxed);
             self.state = State::Stopping;
+            self.active_runtime = None;
             true
         } else { false }
     }
@@ -190,19 +203,23 @@ impl Manager {
     pub fn tick(&mut self) -> Option<Result<String, String>> {
         let task = self.task.as_ref()?;
         match task.rx.try_recv() {
-            Ok(Event::Ready(connection, elapsed)) if self.state == State::Starting => {
+            Ok(Event::Ready(connection, elapsed, runtime)) if self.state == State::Starting => {
                 let port = connection.port;
                 self.state = State::Ready(connection);
-                Some(Ok(format!("Model loaded in {:.1}s. Authenticated local server ready on 127.0.0.1:{port}.", elapsed.as_secs_f32())))
+                self.active_runtime = Some(runtime.clone());
+                Some(Ok(format!("Model loaded in {:.1}s. Authenticated local server ready on 127.0.0.1:{port}. {runtime}.", elapsed.as_secs_f32())))
             }
             Ok(Event::Ready(..)) | Err(TryRecvError::Empty) => None,
+            Ok(Event::Diagnostic(message)) => Some(Ok(message)),
             Ok(Event::End(result)) => {
                 self.task.take();
+                self.active_runtime = None;
                 self.state = if result.is_ok() { State::Stopped } else { State::Failed };
                 Some(result.map(|_| "Managed engine stopped.".into()))
             }
             Err(TryRecvError::Disconnected) => {
                 self.task.take();
+                self.active_runtime = None;
                 self.state = State::Failed;
                 Some(Err("Engine worker ended unexpectedly.".into()))
             }
@@ -219,8 +236,27 @@ impl Drop for OwnedChild {
 }
 
 fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> Result<(), String> {
-    let (binary, model) = config.validate()?;
+    let model = config.validate_model()?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
+    let cpu_path = Runtime::Cpu.bundled_path(&package_root());
+    let choice = prepare_runtime(&config, &cpu_path, cancel);
+    if cancel.load(Ordering::Relaxed) { return Ok(()); }
+    let (binary, device, fallback) = choice?;
+    if let Some(reason) = &fallback {
+        let _ = tx.send(Event::Diagnostic(format!("{reason} Using bundled CPU for this launch. Saved GPU layers are unchanged.")));
+    }
+    if let Some(device) = &device {
+        let model_bytes = fs::metadata(&model).map_err(|e| format!("Cannot read model size: {e}"))?.len();
+        let headroom_mib = model_bytes.div_ceil(1_048_576).saturating_add(2048);
+        let memory = device.free_mib.map_or_else(|| "free memory unknown".into(), |mib| format!("{mib} MiB reported free"));
+        let caution = if device.free_mib.is_none_or(|mib| mib < headroom_mib) {
+            " Full model offload is not estimated to fit with a 2 GiB reserve. Use conservative layers or /runtime cpu."
+        } else { "" };
+        let _ = tx.send(Event::Diagnostic(format!(
+            "{} validated {} ({memory}). Requested {} GPU layers.{caution}",
+            device.family.label(), device.id, config.profile.gpu_layers,
+        )));
+    }
 
     #[cfg(windows)]
     let job = {
@@ -238,11 +274,20 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     let api_key = new_api_key().map_err(|error| format!("Cannot generate a local engine API key: {error}"))?;
     let mut command = Command::new(&binary);
     command.env("LLAMA_API_KEY", api_key.as_ref()).env_remove("LLAMA_ARG_API_KEY_FILE");
+    let layers = device.as_ref().map_or(0, |_| config.profile.gpu_layers);
     command.arg("-m").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
             "--alias", "local", "--ctx-size", &config.profile.context.to_string(),
-            "--n-gpu-layers", &config.profile.gpu_layers.to_string(), "--parallel", "1"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            "--n-gpu-layers", &layers.to_string(), "--threads", &config.threads.to_string(), "--parallel", "1"])
+        .stdin(Stdio::null()).stdout(Stdio::null());
+    if let Some(device) = &device {
+        command.args(["--device", &device.id]).stderr(Stdio::piped());
+    } else {
+        command.env_remove("LLAMA_ARG_DEVICE").stderr(Stdio::null());
+        if config.runtime != Runtime::Custom || fallback.is_some() {
+            command.args(["--device", "none"]);
+        }
+    }
     if let Some(parent) = binary.parent() { command.current_dir(parent); }
     #[cfg(windows)]
     {
@@ -259,6 +304,7 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
         }
         return Err(format!("Cannot attach llama-server to the Windows engine job: {error}"));
     }
+    let offload_report = child.0.stderr.take().map(read_offload_report);
     let started = Instant::now();
     let mut ready = false;
     loop {
@@ -279,7 +325,10 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
                     return Err(engine_exit_message(status, false));
                 }
                 ready = true;
-                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, started.elapsed())).is_err() { return Ok(()); }
+                let elapsed = started.elapsed();
+                let layers = offload_report.as_ref().and_then(|report| report.recv_timeout(Duration::from_millis(75)).ok());
+                let runtime = runtime::active_label(device.as_ref(), layers);
+                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, elapsed, runtime)).is_err() { return Ok(()); }
             }
         }
         let wait = if ready {
@@ -289,6 +338,98 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
         };
         thread::sleep(wait);
     }
+}
+
+fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool)
+    -> Result<(PathBuf, Option<Device>, Option<String>), String>
+{
+    if config.runtime.should_probe(config.profile.gpu_layers) {
+        let accelerated = validate_runtime(&config.binary).and_then(|binary| {
+            probe_devices(&binary, config.runtime, cancel).map(|device| (binary, device))
+        });
+        match accelerated {
+            Ok((binary, device)) => return Ok((binary, Some(device), None)),
+            Err(error) if !cancel.load(Ordering::Relaxed) => return cpu_fallback(cpu_path, error),
+            Err(error) => return Err(error),
+        }
+    }
+    if matches!(config.runtime, Runtime::Cuda | Runtime::Vulkan | Runtime::Hip) {
+        return cpu_fallback(cpu_path, "GPU layers are set to zero.".into());
+    }
+    Ok((validate_runtime(&config.binary)?, None, None))
+}
+
+fn cpu_fallback(cpu_path: &Path, reason: String) -> Result<(PathBuf, Option<Device>, Option<String>), String> {
+    let binary = validate_runtime(cpu_path).map_err(|error| format!("{reason} Bundled CPU fallback unavailable: {error}"))?;
+    Ok((binary, None, Some(reason)))
+}
+
+fn probe_devices(binary: &Path, requested: Runtime, cancel: &AtomicBool) -> Result<Device, String> {
+    const OUTPUT_LIMIT: u64 = 32 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut command = Command::new(binary);
+    command.arg("--list-devices")
+        .env_remove("LLAMA_API_KEY").env_remove("LLAMA_ARG_API_KEY_FILE").env_remove("LLAMA_ARG_DEVICE")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(parent) = binary.parent() { command.current_dir(parent); }
+    #[cfg(windows)]
+    let probe_job = {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+        EngineJob::new().map_err(|e| format!("Cannot create a runtime probe job: {e}"))?
+    };
+    let mut child = OwnedChild(command.spawn().map_err(|e| format!("Cannot launch device probe: {e}"))?);
+    #[cfg(windows)]
+    if let Err(error) = probe_job.attach(&child.0)
+        && child.0.try_wait().map_err(|e| e.to_string())?.is_none()
+    {
+        return Err(format!("Cannot attach device probe to Windows job: {error}"));
+    }
+    let stdout = child.0.stdout.take().ok_or("Device probe output unavailable.")?;
+    let (result_tx, result_rx) = mpsc::channel();
+    let _reader = thread::Builder::new().name("riku-device-probe".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes);
+        let _ = result_tx.send(result.map(|_| bytes));
+    }).map_err(|e| e.to_string())?;
+    loop {
+        if cancel.load(Ordering::Relaxed) { return Err("Engine startup cancelled.".into()); }
+        if Instant::now() >= deadline { return Err("llama-server --list-devices timed out.".into()); }
+        if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() { return Err(format!("Device probe failed ({status}).")); }
+            let bytes = result_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)))
+                .map_err(|_| "Device probe output unavailable or incomplete.")?
+                .map_err(|e| format!("Cannot read device list: {e}"))?;
+            if bytes.len() as u64 > OUTPUT_LIMIT { return Err("Device probe output exceeds its limit.".into()); }
+            return runtime::select_device(requested, &String::from_utf8_lossy(&bytes))
+                .ok_or_else(|| format!("{} device unavailable in this llama.cpp runtime.", requested.label()));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn read_offload_report(stderr: std::process::ChildStderr) -> Receiver<u32> {
+    use std::io::{BufRead, BufReader};
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    // Inspect only a bounded startup prefix. Drain later output without keeping
+    // it so pipe back-pressure cannot stall an otherwise healthy server.
+    let _reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut prefix = BufReader::new((&mut reader).take(256 * 1024));
+        let mut line = Vec::new();
+        while prefix.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Some(count) = runtime::reported_gpu_layers(&String::from_utf8_lossy(&line)) {
+                let _ = tx.try_send(count);
+                break;
+            }
+            line.clear();
+        }
+        drop(prefix);
+        drop(tx);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
+    rx
 }
 
 fn engine_exit_message(status: ExitStatus, ready: bool) -> String {
@@ -608,10 +749,27 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_accelerated_runtime_uses_validated_cpu_without_changing_override() {
+        let root = crate::settings::TestRoot::new();
+        let fallback = Runtime::Cpu.bundled_path(&root.0);
+        fs::create_dir(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, b"test runtime path only").unwrap();
+        let mut config = Config::new();
+        config.runtime = Runtime::Cuda;
+        config.binary = Runtime::Cuda.bundled_path(&root.0);
+        config.profile.gpu_layers = 20;
+        let cancel = AtomicBool::new(false);
+        let (path, device, reason) = prepare_runtime(&config, &fallback, &cancel).unwrap();
+        assert_eq!(path, fallback.canonicalize().unwrap());
+        assert!(device.is_none() && reason.is_some());
+        assert_eq!(config.profile.gpu_layers, 20);
+    }
+
+    #[test]
     fn invalid_engine_path_is_reported_without_launch() {
         let mut manager = Manager::new();
         manager.config.binary = PathBuf::from("missing-riku-test-engine/llama-server.exe");
-        assert!(manager.config.validate().is_err());
+        assert!(validate_runtime(&manager.config.binary).is_err());
         assert!(!manager.running());
         assert!(manager.connection().is_none());
     }

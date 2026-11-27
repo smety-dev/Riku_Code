@@ -1,6 +1,6 @@
-use std::{collections::VecDeque, path::PathBuf, sync::mpsc::TryRecvError, time::{Duration, Instant}};
+use std::{collections::VecDeque, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
+use crate::{engine::{self, Manager}, hardware::{self, Hardware}, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, runtime::{self, Runtime}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -50,6 +50,7 @@ pub struct App {
     download: Option<Download>,
     engine: Manager,
     settings_root: Option<PathBuf>,
+    inventory_result: Option<Receiver<String>>,
     model_selection: ModelSelection,
     start_after_verify: bool,
     managed_native: bool,
@@ -69,7 +70,7 @@ impl App {
             input: String::new(), history: VecDeque::new(), should_quit: false,
             backend: Backend::Native, model: Backend::Native.default_model().into(), reasoning_mode: ReasoningMode::Auto, show_reasoning: false,
             active: None, download: None, engine: Manager::new(), settings_root,
-            model_selection: ModelSelection::Manual, start_after_verify: false,
+            model_selection: ModelSelection::Manual, start_after_verify: false, inventory_result: None,
             managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
         app.log(MessageKind::Info, "/setup for native setup; /settings for portable preferences; /backend ollama to use Ollama.");
@@ -90,6 +91,7 @@ impl App {
         self.reasoning_mode = preferences.reasoning.unwrap_or_default();
         self.show_reasoning = preferences.show_reasoning.unwrap_or_default();
         if let Some(model) = preferences.model {
+            self.managed_native = true;
             let Some(root) = &self.settings_root else { return; };
             match model.resolve(root) {
                 Ok(path) => {
@@ -113,7 +115,7 @@ impl App {
         if reset {
             if self.engine.running() { return Err("Stop the managed engine before resetting settings.".into()); }
             settings::save(root, &Preferences::default(), true).map_err(|e| format!("Settings reset failed: {e}"))?;
-            self.engine.config.profile = Hardware::detect().recommend();
+            self.apply_cpu_profile(None);
             self.engine.config.model = None;
             self.reasoning_mode = ReasoningMode::Auto;
             self.show_reasoning = false;
@@ -143,7 +145,7 @@ impl App {
     pub fn busy(&self) -> bool { self.active.is_some() || self.download.is_some() }
     pub fn engine_status(&self) -> String {
         if self.backend == Backend::Native && self.managed_native { self.engine.status() }
-        else { "External local server · not checked".into() }
+        else { format!("External {} · not checked", self.backend.name()) }
     }
     pub fn reasoning_status(&self) -> &'static str {
         if self.backend == Backend::Native && !self.managed_native {
@@ -215,10 +217,18 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/setup - first-time setup | /engine - native setup | /hardware | /models | /settings | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+                "/setup - first-time setup | /engine - native setup | /hardware | /runtime | /models | /settings | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
             "/status" => self.log(MessageKind::Info, format!("{} · {} · Reasoning: {}. {}",
                 self.backend.name(), self.model, self.reasoning_status(), self.engine_status())),
-            "/hardware" => self.log(MessageKind::Info, Hardware::detect().summary()),
+            "/hardware" => self.scan_hardware(),
+            "/runtime" => {
+                let active = self.engine.active_runtime().unwrap_or("no managed engine ready");
+                self.log(MessageKind::Info, format!(
+                    "Selected: {} · active: {active}\n{}\n/runtime cpu | /runtime cuda [PATH] | /runtime vulkan [PATH] | /runtime hip [PATH]",
+                    self.engine.config.runtime.label(), runtime::inventory(&engine::package_root()),
+                ));
+            }
+            _ if input.starts_with("/runtime ") => self.select_runtime(&input[9..]),
             "/settings" => {
                 let location = self.settings_root.as_ref().map_or_else(
                     || "Executable folder unavailable".into(),
@@ -242,7 +252,7 @@ impl App {
             }
             "/setup" => {
                 let engine = if self.engine.config.binary.is_file() { "Engine executable found (not yet verified)." } else { "Engine missing. Use the private portable CPU package or /engine exe PATH." };
-                self.log(MessageKind::Info, format!("{engine}\n{}\n{}\nAfter verification, use /engine start. /setup download requires about 4 GB free disk and internet.", setup::description(), Hardware::detect().summary()));
+                self.log(MessageKind::Info, format!("{engine}\n{}\n{}\nAfter verification, use /engine start. /setup download requires about 4 GB free disk and internet.", setup::description(), Hardware::detect().summary(crate::catalog::DEFAULT.estimated_bytes)));
             }
             "/setup download" => {
                 if self.engine.running() {
@@ -266,7 +276,7 @@ impl App {
                 }
             }
             "/models" => self.log(MessageKind::Info, engine::discover_models()),
-            "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
+            "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine threads N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
             _ if input.starts_with("/engine ") => self.engine_command(&input[8..]),
             "/clear" => { self.history.clear(); self.turns.clear(); }
             "/quit" => self.should_quit = true,
@@ -311,6 +321,56 @@ impl App {
                     finish: None, first_output: None, first_answer: None, metrics: TokenMetrics::default() });
             }
         }
+    }
+
+    fn scan_hardware(&mut self) {
+        if self.inventory_result.is_some() {
+            self.log(MessageKind::Info, "Hardware inventory in progress.");
+            return;
+        }
+        let model = self.engine.config.model.clone();
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("riku-hardware".into()).spawn(move || {
+            let report = hardware::inventory(hardware::model_size(model.as_deref()));
+            let _ = tx.send(report);
+        }) {
+            Ok(_) => {
+                self.inventory_result = Some(rx);
+                self.log(MessageKind::Info, "Scanning local hardware…");
+            }
+            Err(error) => self.log(MessageKind::Warning, format!("Cannot start hardware inventory: {error}")),
+        }
+    }
+
+    fn apply_cpu_profile(&mut self, model_bytes: Option<u64>) {
+        let hardware = Hardware::detect();
+        self.engine.config.profile = hardware.recommend(model_bytes.unwrap_or(crate::catalog::DEFAULT.estimated_bytes));
+        self.engine.config.threads = hardware.recommended_threads() as u32;
+    }
+
+    fn select_runtime(&mut self, input: &str) {
+        if self.engine.running() {
+            self.log(MessageKind::Warning, "Stop the managed engine before switching runtime.");
+            return;
+        }
+        let (kind, path) = input.split_once(' ').unwrap_or((input, ""));
+        let Some(runtime) = Runtime::from_command(kind) else {
+            self.log(MessageKind::Warning, "Choose /runtime cpu, cuda, vulkan or hip.");
+            return;
+        };
+        let path = engine::input_path(path);
+        if runtime == Runtime::Cpu && !path.as_os_str().is_empty() {
+            self.log(MessageKind::Warning, "/runtime cpu selects the bundled CPU runtime. Use /engine exe PATH for a trusted custom binary.");
+            return;
+        }
+        self.engine.config.runtime = runtime;
+        self.engine.config.binary = if path.as_os_str().is_empty() {
+            runtime.bundled_path(&engine::package_root())
+        } else { path };
+        self.log(MessageKind::Info, format!(
+            "{} selected for the session. Accelerated launches require a nonzero /engine gpu value and a verified device.",
+            runtime.label(),
+        ));
     }
 
     fn set_reasoning(&mut self, mode: ReasoningMode) {
@@ -370,13 +430,19 @@ impl App {
             }
             "start" => self.start_engine(),
             "auto" => {
-                self.engine.config.profile = Hardware::detect().recommend();
-                Ok(format!("CPU profile selected: {:?}", self.engine.config.profile))
+                let size = hardware::model_size(self.engine.config.model.as_deref());
+                self.apply_cpu_profile(Some(size));
+                Ok(format!("Estimated CPU profile: context {}, GPU layers 0, {} generation threads. Model fit is not guaranteed.",
+                    self.engine.config.profile.context, self.engine.config.threads))
             }
             _ if command.starts_with("exe ") => {
                 let path = engine::input_path(&command[4..]);
                 if path.as_os_str().is_empty() { Err("Choose an executable path.".into()) }
-                else { self.engine.config.binary = path; Ok("Executable selected. Only start trusted binaries.".into()) }
+                else {
+                    self.engine.config.binary = path;
+                    self.engine.config.runtime = Runtime::Custom;
+                    Ok("Executable selected. Only start trusted binaries.".into())
+                }
             }
             _ if command.starts_with("gguf ") => {
                 let path = engine::input_path(&command[5..]);
@@ -384,11 +450,21 @@ impl App {
                 else {
                     self.engine.config.model = Some(path);
                     self.model_selection = ModelSelection::Manual;
+                    if self.backend == Backend::Native { self.managed_native = true; }
                     Ok("Trusted GGUF selected. Startup checks its header. For the catalog SHA-256 check use /setup use PATH.".into())
                 }
             }
             _ if command.starts_with("ctx ") => self.engine.config.set_context(&command[4..]).map(|_| "Context updated.".into()),
-            _ if command.starts_with("gpu ") => self.engine.config.set_layers(&command[4..]).map(|_| "GPU layers updated. Compatibility not verified.".into()),
+            _ if command.starts_with("gpu ") => self.engine.config.set_layers(&command[4..]).map(|_| "GPU layer preference updated. An accelerated runtime must be selected and verified.".into()),
+            _ if command.starts_with("threads ") => {
+                match command[8..].parse::<u32>() {
+                    Ok(threads @ 1..=256) => {
+                        self.engine.config.threads = threads;
+                        Ok("CPU thread count updated for this session.".into())
+                    }
+                    _ => Err("CPU threads must be 1–256.".into()),
+                }
+            }
             _ => Err("Unknown engine command. Use /engine.".into()),
         };
         match result {
@@ -398,6 +474,15 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        let inventory = self.inventory_result.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(report) => Some((MessageKind::Info, report)),
+            Err(TryRecvError::Disconnected) => Some((MessageKind::Warning, "Hardware scan stopped unexpectedly.".into())),
+            Err(TryRecvError::Empty) => None,
+        });
+        if let Some((kind, report)) = inventory {
+            self.inventory_result = None;
+            self.log(kind, report);
+        }
         let downloaded = self.download.as_ref().and_then(|download| match download.rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Disconnected) => Some(Err("Model download worker ended unexpectedly.".into())),
@@ -411,6 +496,7 @@ impl App {
                 Ok(path) => {
                     self.engine.config.model = Some(path);
                     self.model_selection = ModelSelection::CatalogVerified;
+                    if self.backend == Backend::Native { self.managed_native = true; }
                     self.log(MessageKind::Info, "Catalog model SHA-256 verified and selected.");
                     if start_after {
                         match self.start_engine() {
@@ -631,6 +717,7 @@ mod tests {
         assert_eq!(restored.reasoning_mode, ReasoningMode::Deep);
         assert!(restored.show_reasoning);
         assert_eq!(restored.backend, Backend::Native);
+        assert_eq!(restored.engine_status(), "Managed engine stopped");
         assert!(!restored.engine.running());
         assert!(!restored.busy());
 
@@ -733,7 +820,7 @@ mod tests {
                 Update::Text("Ahoj".into()),
                 Update::Finish(FinishReason::Stop),
                 Update::Metrics(TokenMetrics {
-                    input_tokens: Some(20), output_tokens: Some(4), generation_tps: Some(5.5),
+                    input_tokens: Some(20), output_tokens: Some(4), generation_tps: Some(5.5), ..TokenMetrics::default()
                 }),
                 Update::Done,
             ]),
