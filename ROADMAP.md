@@ -12,7 +12,8 @@
 - [ ] Verify updated CI and manually test both backends, managed startup/stop, cancellation and rendering on authorized hardware
 - [x] Engine manager Windows CI passed 24 tests and build
 - [x] Initial private CPU runtime packaging and explicit SHA-256-verified single-model download
-- [ ] Verify new CI package and perform real model startup/chat on authorized hardware
+- [x] Windows CI built and uploaded the private CPU package
+- [ ] Perform real model startup/chat and verify cancellation on authorized Windows hardware
 - [ ] GPU detection and runtime variants; additional model recommendations
 
 ## Next stages

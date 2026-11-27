@@ -3,10 +3,10 @@
 //! never terminated. Health is checked before enabling managed chat.
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use crate::hardware::{Hardware, Profile};
 
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct Config {
@@ -231,41 +232,85 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     loop {
         if cancel.load(Ordering::Relaxed) { return Ok(()); }
         if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
-            return Err(format!("llama-server exited ({status}). Check runtime DLLs, model compatibility and memory."));
+            return Err(engine_exit_message(status, ready));
         }
         if !ready {
-            if started.elapsed() >= START_TIMEOUT { return Err("Model loading timed out after 300 seconds.".into()); }
-            if healthy(port) && child.0.try_wait().map_err(|e| e.to_string())?.is_none() {
+            let remaining = START_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "llama-server did not become ready on 127.0.0.1:{port} within {} seconds. Check model compatibility, available memory and the context size ({}).",
+                    START_TIMEOUT.as_secs(), config.profile.context
+                ));
+            }
+            if healthy(port, remaining.min(PROBE_TIMEOUT)) {
+                if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
+                    return Err(engine_exit_message(status, false));
+                }
                 ready = true;
                 if tx.send(Event::Ready(port)).is_err() { return Ok(()); }
             }
         }
-        thread::sleep(Duration::from_millis(250));
+        let wait = if ready {
+            POLL_INTERVAL
+        } else {
+            POLL_INTERVAL.min(START_TIMEOUT.saturating_sub(started.elapsed()))
+        };
+        thread::sleep(wait);
     }
 }
 
-fn healthy(port: u16) -> bool {
+fn engine_exit_message(status: ExitStatus, ready: bool) -> String {
+    let (phase, default_hint) = if ready {
+        ("after becoming ready", "Check available memory and the selected runtime.")
+    } else {
+        ("before becoming ready", "Check model compatibility, available memory and the selected runtime.")
+    };
+    #[cfg(windows)]
+    let hint = status.code().and_then(windows_exit_hint).unwrap_or(default_hint);
+    #[cfg(not(windows))]
+    let hint = default_hint;
+    format!("llama-server exited {phase} ({status}). {hint}")
+}
+
+#[cfg(windows)]
+fn windows_exit_hint(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC000_0135 => Some("Windows could not find a required DLL. Check that the complete runtime is present."),
+        0xC000_007B => Some("Windows could not load the executable or a DLL. Check that the runtime files match the Windows architecture."),
+        0xC000_0139 => Some("Windows could not find a DLL entry point. Check that all runtime files come from the same release."),
+        0xC000_001D => Some("The runtime hit an illegal CPU instruction. Check the build's CPU instruction-set requirements."),
+        _ => None,
+    }
+}
+
+fn healthy(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return false; };
-    if stream.set_read_timeout(Some(PROBE_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(PROBE_TIMEOUT)).is_err()
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else { return false; };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err()
         || stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() {
         return false;
     }
-    // Limit response bytes and wall-clock time even if a local listener
-    // sends a deliberately slow response.
-    let mut line = Vec::new();
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut reader = BufReader::new(stream);
-    while line.len() < 256 && Instant::now() < deadline {
-        let Ok(buffer) = reader.fill_buf() else { return false; };
-        if buffer.is_empty() { break; }
-        let take = buffer.iter().position(|b| *b == b'\n').map_or(buffer.len(), |i| i + 1).min(256 - line.len());
-        line.extend_from_slice(&buffer[..take]);
-        reader.consume(take);
-        if line.ends_with(b"\n") { break; }
+    read_health_status(&mut stream, deadline)
+}
+
+fn read_health_status(stream: &mut TcpStream, deadline: Instant) -> bool {
+    let mut line = [0; 256];
+    let mut used = 0;
+    while used < line.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        let Ok(count) = stream.read(&mut line[used..]) else { return false; };
+        if count == 0 || Instant::now() >= deadline { return false; }
+        if let Some(newline) = line[used..used + count].iter().position(|&byte| byte == b'\n') {
+            return health_status(&String::from_utf8_lossy(&line[..used + newline + 1]));
+        }
+        used += count;
     }
-    line.ends_with(b"\n") && health_status(&String::from_utf8_lossy(&line))
+    false
 }
 
 fn health_status(line: &str) -> bool {
@@ -276,6 +321,21 @@ fn health_status(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[cfg(windows)]
+    #[test]
+    fn engine_exit_diagnostics_report_phase_and_windows_loader_errors() {
+        use std::os::windows::process::ExitStatusExt;
+
+        let missing_dll = engine_exit_message(ExitStatus::from_raw(0xC000_0135), false);
+        assert!(missing_dll.contains("before becoming ready"));
+        assert!(missing_dll.contains("could not find a required DLL"));
+
+        let unexpected = engine_exit_message(ExitStatus::from_raw(1), true);
+        assert!(unexpected.contains("after becoming ready"));
+        assert!(unexpected.contains("available memory"));
+    }
 
     #[test]
     fn profile_values_are_bounded() {
@@ -316,8 +376,19 @@ mod tests {
             }
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        assert!(healthy(port));
+        assert!(healthy(port, PROBE_TIMEOUT));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn health_status_rejects_response_after_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+
+        assert!(!read_health_status(&mut client, Instant::now()));
+        assert!(read_health_status(&mut client, Instant::now() + Duration::from_secs(2)));
     }
 
     #[test]
