@@ -346,7 +346,7 @@ mod tests {
         send(&mut app, "/engine gpu 0");
         assert_eq!(app.engine.config.profile.gpu_layers, 0);
         send(&mut app, "/engine gguf \"some folder/model.gguf\"");
-        assert_eq!(app.engine.config.model.unwrap(), std::path::PathBuf::from("some folder/model.gguf"));
+        assert_eq!(app.engine.config.model.as_deref(), Some(std::path::Path::new("some folder/model.gguf")));
         assert!(!app.engine.running());
     }
     #[test]
