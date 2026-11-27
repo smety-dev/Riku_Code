@@ -15,33 +15,47 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect documentation-only changes
+        id: changes
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $range = switch ($env:EVENT_NAME) {
+            'pull_request' { "$env:PR_BASE...$env:PR_HEAD" }
+            'push' { "$env:PUSH_BEFORE..$env:PUSH_AFTER" }
+          }
+          $docsOnly = $false
+          if ($range -and $range -notmatch '(?:^|\.)0{40}(?:\.|$)') {
+            # Exclude Markdown only in the repository root and under docs/.
+            # Rename detection is disabled so moves across the boundary count.
+            git diff --quiet --no-renames $range -- . ':(top,exclude,glob)*.md' ':(top,exclude,glob)docs/**/*.md'
+            $docsOnly = $LASTEXITCODE -eq 0
+          }
+          if ($docsOnly) {
+            'docs_only=true' >> $env:GITHUB_OUTPUT
+            Write-Host 'No changes outside Markdown documentation. Skipping Cargo checks.'
+          } else {
+            'docs_only=false' >> $env:GITHUB_OUTPUT
+          }
+          exit 0
       - name: Rust stable (MSVC)
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup default stable-x86_64-pc-windows-msvc
           rustc --version
       - name: Check
+        if: steps.changes.outputs.docs_only != 'true'
         run: cargo check --locked --all-targets
       - name: Test
+        if: steps.changes.outputs.docs_only != 'true'
         run: cargo test --locked
-      - name: Release build
-        run: cargo build --locked --release
-      - name: Package UI-only preview
-        uses: actions/upload-artifact@v4
-        with:
-          name: Riku-Code-v0.1.0-Windows-x64-preview
-          path: |
-            target/release/riku-code.exe
-            README.md
-          if-no-files-found: error
-      - name: Build portable CPU preview
-        shell: pwsh
-        run: ./scripts/package-preview.ps1
-      - name: Upload portable CPU preview
-        uses: actions/upload-artifact@v4
-        with:
-          name: Riku-Code-v0.1.0-Windows-x64-CPU-portable
-          path: |
-            dist/*.zip
-            dist/*.zip.sha256
-          if-no-files-found: error

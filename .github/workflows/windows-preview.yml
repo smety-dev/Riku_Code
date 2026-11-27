@@ -1,0 +1,41 @@
+name: Windows Portable Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-preview:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Rust stable (MSVC)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Package UI-only preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: Riku-Code-v0.1.0-Windows-x64-preview
+          path: |
+            target/release/riku-code.exe
+            README.md
+          if-no-files-found: error
+      - name: Build portable CPU preview
+        shell: pwsh
+        run: ./scripts/package-preview.ps1
+      - name: Upload portable CPU preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: Riku-Code-v0.1.0-Windows-x64-CPU-portable
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error

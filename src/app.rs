@@ -1,6 +1,6 @@
-use std::{collections::VecDeque, sync::mpsc::TryRecvError, time::{Duration, Instant}};
+use std::{collections::VecDeque, path::PathBuf, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, setup::{self, Download}};
+use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -30,6 +30,14 @@ struct Active {
     metrics: TokenMetrics,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum ModelSelection {
+    #[default]
+    Manual,
+    CatalogVerified,
+    CatalogPending,
+}
+
 pub struct App {
     pub input: String,
     pub history: VecDeque<Message>,
@@ -41,6 +49,9 @@ pub struct App {
     active: Option<Active>,
     download: Option<Download>,
     engine: Manager,
+    settings_root: Option<PathBuf>,
+    model_selection: ModelSelection,
+    start_after_verify: bool,
     managed_native: bool,
     turns: VecDeque<Turn>,
     last_activity: Instant,
@@ -49,13 +60,80 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let root = std::env::current_exe().ok().and_then(|path| path.parent().map(PathBuf::from));
+        Self::at_root(root)
+    }
+
+    fn at_root(settings_root: Option<PathBuf>) -> Self {
         let mut app = Self {
             input: String::new(), history: VecDeque::new(), should_quit: false,
             backend: Backend::Native, model: Backend::Native.default_model().into(), reasoning_mode: ReasoningMode::Auto, show_reasoning: false,
-            active: None, download: None, engine: Manager::new(), managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
+            active: None, download: None, engine: Manager::new(), settings_root,
+            model_selection: ModelSelection::Manual, start_after_verify: false,
+            managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
-        app.log(MessageKind::Info, "/setup for first-time native setup; /hardware for CPU recommendation; /backend ollama to use Ollama.");
+        app.log(MessageKind::Info, "/setup for native setup; /settings for portable preferences; /backend ollama to use Ollama.");
+        if let Some(root) = &app.settings_root {
+            match settings::load(root) {
+                Ok(preferences) => app.restore_preferences(preferences),
+                Err(error) => app.log(MessageKind::Warning, format!(
+                    "Settings could not be loaded: {error}. Using defaults. The original file was kept. Use /settings reset to replace it intentionally."
+                )),
+            }
+        }
         app
+    }
+
+    fn restore_preferences(&mut self, preferences: Preferences) {
+        if let Some(context) = preferences.context { self.engine.config.profile.context = context; }
+        if let Some(layers) = preferences.gpu_layers { self.engine.config.profile.gpu_layers = layers; }
+        self.reasoning_mode = preferences.reasoning.unwrap_or_default();
+        self.show_reasoning = preferences.show_reasoning.unwrap_or_default();
+        if let Some(model) = preferences.model {
+            let Some(root) = &self.settings_root else { return; };
+            match model.resolve(root) {
+                Ok(path) => {
+                    self.engine.config.model = Some(path);
+                    if model.catalog {
+                        self.model_selection = ModelSelection::CatalogPending;
+                        self.log(MessageKind::Info, "Saved catalog model found. /engine start will verify its SHA-256 before starting.");
+                    } else {
+                        self.log(MessageKind::Info, "Saved model path restored. /engine start checks its GGUF header.");
+                    }
+                }
+                Err(error) => self.log(MessageKind::Warning, format!(
+                    "Saved model unavailable: {error}. Choose an existing catalog copy with /setup use PATH or a trusted GGUF with /engine gguf PATH."
+                )),
+            }
+        }
+    }
+
+    fn settings_command(&mut self, reset: bool) -> Result<String, String> {
+        let root = self.settings_root.as_ref().ok_or("Cannot locate the executable folder.")?;
+        if reset {
+            if self.engine.running() { return Err("Stop the managed engine before resetting settings.".into()); }
+            settings::save(root, &Preferences::default(), true).map_err(|e| format!("Settings reset failed: {e}"))?;
+            self.engine.config.profile = Hardware::detect().recommend();
+            self.engine.config.model = None;
+            self.reasoning_mode = ReasoningMode::Auto;
+            self.show_reasoning = false;
+            self.model_selection = ModelSelection::Manual;
+            return Ok("Portable settings reset. Model files were kept.".into());
+        }
+        let catalog = self.model_selection != ModelSelection::Manual;
+        let model = self.engine.config.model.as_deref()
+            .map(|path| SavedModel::from_selection(root, path, catalog)).transpose()
+            .map_err(|e| format!("Cannot save selected model path: {e}"))?;
+        let preferences = Preferences {
+            context: Some(self.engine.config.profile.context),
+            gpu_layers: Some(self.engine.config.profile.gpu_layers),
+            reasoning: Some(self.reasoning_mode),
+            show_reasoning: Some(self.show_reasoning),
+            model,
+        };
+        settings::save(root, &preferences, false)
+            .map_err(|e| format!("Settings save failed: {e}. To replace an invalid file intentionally, use /settings reset."))?;
+        Ok("Portable settings saved.".into())
     }
 
     pub fn mood(&self) -> Mood {
@@ -137,10 +215,31 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/setup - first-time setup | /engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+                "/setup - first-time setup | /engine - native setup | /hardware | /models | /settings | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
             "/status" => self.log(MessageKind::Info, format!("{} · {} · Reasoning: {}. {}",
                 self.backend.name(), self.model, self.reasoning_status(), self.engine_status())),
             "/hardware" => self.log(MessageKind::Info, Hardware::detect().summary()),
+            "/settings" => {
+                let location = self.settings_root.as_ref().map_or_else(
+                    || "Executable folder unavailable".into(),
+                    |root| root.join(settings::FILE_NAME).display().to_string(),
+                );
+                let model = self.engine.config.model.as_ref().map_or_else(
+                    || "not selected".into(),
+                    |path| path.display().to_string(),
+                );
+                self.log(MessageKind::Info, format!(
+                    "{location}\nContext {} | GPU layers {} | Reasoning {} | Transcript {}\nModel: {model}\n/settings save | /settings reset",
+                    self.engine.config.profile.context, self.engine.config.profile.gpu_layers,
+                    self.reasoning_mode.label(), if self.show_reasoning { "visible" } else { "hidden" },
+                ));
+            }
+            "/settings save" | "/settings reset" => {
+                match self.settings_command(input == "/settings reset") {
+                    Ok(message) => self.log(MessageKind::Info, message),
+                    Err(message) => self.log(MessageKind::Warning, message),
+                }
+            }
             "/setup" => {
                 let engine = if self.engine.config.binary.is_file() { "Engine executable found (not yet verified)." } else { "Engine missing. Use the private portable CPU package or /engine exe PATH." };
                 self.log(MessageKind::Info, format!("{engine}\n{}\n{}\nAfter verification, use /engine start. /setup download requires about 4 GB free disk and internet.", setup::description(), Hardware::detect().summary()));
@@ -150,9 +249,20 @@ impl App {
                     self.log(MessageKind::Warning, "Stop the managed engine first.");
                     return;
                 }
-                match Download::start(engine::package_root().join("models")) {
+                let root = self.settings_root.clone().unwrap_or_else(engine::package_root);
+                match Download::start(root.join("models")) {
                     Ok(download) => { self.download = Some(download); self.log(MessageKind::Info, "Model download requested. Esc cancels. Existing files are not overwritten."); }
                     Err(error) => self.log(MessageKind::Warning, error),
+                }
+            }
+            _ if input == "/setup use" || input.starts_with("/setup use ") => {
+                let path = if input == "/setup use" {
+                    self.settings_root.clone().unwrap_or_else(engine::package_root).join("models").join(setup::FILE_NAME)
+                } else {
+                    engine::input_path(&input["/setup use ".len()..])
+                };
+                if let Err(error) = self.verify_model(path, false) {
+                    self.log(MessageKind::Warning, error);
                 }
             }
             "/models" => self.log(MessageKind::Info, engine::discover_models()),
@@ -206,7 +316,7 @@ impl App {
     fn set_reasoning(&mut self, mode: ReasoningMode) {
         self.reasoning_mode = mode;
         if self.backend == Backend::Native && !self.managed_native {
-            self.log(MessageKind::Info, format!("{} saved. External llama.cpp uses its server settings.", mode.label()));
+            self.log(MessageKind::Info, format!("{} selected for managed llama.cpp and Ollama. External llama.cpp uses its server settings.", mode.label()));
         } else {
             self.log(MessageKind::Info, format!("Reasoning mode: {}.", mode.label()));
         }
@@ -222,6 +332,24 @@ impl App {
         self.log(MessageKind::Info, format!("{} selected. Model: {}. Start the local server before sending a prompt.", backend.name(), self.model));
     }
 
+    fn verify_model(&mut self, path: PathBuf, start_after: bool) -> Result<(), String> {
+        if self.engine.running() { return Err("Stop the managed engine before verifying a model.".into()); }
+        if path.as_os_str().is_empty() { return Err("Choose a catalog model path.".into()); }
+        self.download = Some(Download::use_existing(path)?);
+        self.start_after_verify = start_after;
+        self.log(MessageKind::Info, "Verifying the existing catalog model offline. Esc cancels.");
+        Ok(())
+    }
+
+    fn start_engine(&mut self) -> Result<String, String> {
+        self.engine.start()?;
+        self.backend = Backend::Native;
+        self.managed_native = true;
+        self.model = "local".into();
+        self.turns.clear();
+        Ok("Starting owned llama-server. Waiting for model readiness.".into())
+    }
+
     fn engine_command(&mut self, command: &str) {
         if command == "stop" {
             let message = if self.engine.stop() { "Stopping owned llama-server..." } else { "No managed engine running." };
@@ -233,13 +361,14 @@ impl App {
             return;
         }
         let result = match command {
-            "start" => self.engine.start().map(|_| {
-                self.backend = Backend::Native;
-                self.managed_native = true;
-                self.model = "local".into();
-                self.turns.clear();
-                "Starting owned llama-server. Waiting for model readiness.".to_string()
-            }),
+            "start" if self.model_selection == ModelSelection::CatalogPending => {
+                let result = self.engine.config.model.clone()
+                    .ok_or_else(|| "Saved catalog model unavailable.".into())
+                    .and_then(|path| self.verify_model(path, true));
+                if let Err(error) = result { self.log(MessageKind::Warning, error); }
+                return;
+            }
+            "start" => self.start_engine(),
             "auto" => {
                 self.engine.config.profile = Hardware::detect().recommend();
                 Ok(format!("CPU profile selected: {:?}", self.engine.config.profile))
@@ -252,7 +381,11 @@ impl App {
             _ if command.starts_with("gguf ") => {
                 let path = engine::input_path(&command[5..]);
                 if path.as_os_str().is_empty() { Err("Choose a model path.".into()) }
-                else { self.engine.config.model = Some(path); Ok("GGUF selected. Header is checked at startup.".into()) }
+                else {
+                    self.engine.config.model = Some(path);
+                    self.model_selection = ModelSelection::Manual;
+                    Ok("Trusted GGUF selected. Startup checks its header. For the catalog SHA-256 check use /setup use PATH.".into())
+                }
             }
             _ if command.starts_with("ctx ") => self.engine.config.set_context(&command[4..]).map(|_| "Context updated.".into()),
             _ if command.starts_with("gpu ") => self.engine.config.set_layers(&command[4..]).map(|_| "GPU layers updated. Compatibility not verified.".into()),
@@ -271,11 +404,22 @@ impl App {
             Err(TryRecvError::Empty) => None,
         });
         if let Some(result) = downloaded {
-            self.download.take();
+            let cancelled = self.download.take().is_some_and(|job| job.cancelled());
+            let start_after = std::mem::take(&mut self.start_after_verify);
             match result {
+                Ok(_) if cancelled => self.log(MessageKind::Warning, "Model setup cancelled."),
                 Ok(path) => {
                     self.engine.config.model = Some(path);
-                    self.log(MessageKind::Info, "Model SHA-256 verified and selected. Use /engine start when ready.");
+                    self.model_selection = ModelSelection::CatalogVerified;
+                    self.log(MessageKind::Info, "Catalog model SHA-256 verified and selected.");
+                    if start_after {
+                        match self.start_engine() {
+                            Ok(message) => self.log(MessageKind::Info, message),
+                            Err(error) => self.log(MessageKind::Warning, error),
+                        }
+                    } else {
+                        self.log(MessageKind::Info, "Use /settings save to remember this model or /engine start to load it.");
+                    }
                 }
                 Err(error) => self.log(MessageKind::Warning, error),
             }
@@ -404,7 +548,7 @@ mod tests {
     }
     #[test]
     fn commands_and_exit() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         send(&mut app, "/help");
         assert!(app.history.back().unwrap().text.contains("/status"));
         send(&mut app, "/clear"); assert!(app.history.is_empty());
@@ -412,7 +556,7 @@ mod tests {
     }
     #[test]
     fn backend_and_model() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         send(&mut app, "/backend ollama"); assert_eq!(app.backend, Backend::Ollama);
         send(&mut app, "/model test:4b"); assert_eq!(app.model, "test:4b");
         send(&mut app, "/think on"); assert_eq!(app.reasoning_mode, ReasoningMode::Deep);
@@ -420,13 +564,13 @@ mod tests {
     }
     #[test]
     fn unicode_input_and_backspace() {
-        let mut app = App::new(); app.insert_text("Ahoj ž");
+        let mut app = App::at_root(None); app.insert_text("Ahoj ž");
         app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(app.input, "Ahoj ");
     }
     #[test]
     fn input_and_history_are_bounded() {
-        let mut app = App::new(); app.insert_text(&"x".repeat(INPUT_LIMIT + 10));
+        let mut app = App::at_root(None); app.insert_text(&"x".repeat(INPUT_LIMIT + 10));
         assert_eq!(app.input.chars().count(), INPUT_LIMIT);
         app.input.clear(); app.insert_text("a\u{1b}\nb"); assert_eq!(app.input, "ab");
         app.input.clear();
@@ -441,12 +585,12 @@ mod tests {
     }
     #[test]
     fn escape_exits() {
-        let mut app = App::new(); app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let mut app = App::at_root(None); app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.should_quit);
     }
     #[test]
     fn engine_configuration_commands_do_not_launch() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         send(&mut app, "/engine ctx 4096");
         assert_eq!(app.engine.config.profile.context, 4096);
         send(&mut app, "/engine gpu 0");
@@ -456,15 +600,87 @@ mod tests {
         assert!(!app.engine.running());
     }
     #[test]
+    fn settings_restore_without_launch_and_reset_preserves_models() {
+        let root = settings::TestRoot::new();
+        let models = root.0.join("models");
+        let model = models.join("liš ka.gguf");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(&model, b"GGUF fixture").unwrap();
+        let mut first = App::at_root(Some(root.0.clone()));
+        send(&mut first, &format!("/engine gguf \"{}\"", model.display()));
+        send(&mut first, "/engine ctx 4096");
+        send(&mut first, "/engine gpu 12");
+        send(&mut first, "/think deep");
+        send(&mut first, "/reasoning show");
+        send(&mut first, "/backend ollama");
+        send(&mut first, "/model private-session-model");
+        send(&mut first, "/engine exe runtime-selected-only.exe");
+        first.turns.push_back(Turn { user: "private-prompt".into(), assistant: "private-answer".into() });
+        assert!(!root.0.join(settings::FILE_NAME).exists());
+        send(&mut first, "/settings save");
+        let saved = std::fs::read_to_string(root.0.join(settings::FILE_NAME)).unwrap();
+        assert!(!saved.contains("private-"));
+        assert!(!saved.contains("runtime-selected-only.exe"));
+        assert!(!saved.contains("api_key"));
+        assert!(saved.contains("\"kind\": \"portable\""));
+
+        let mut restored = App::at_root(Some(root.0.clone()));
+        assert_eq!(restored.engine.config.model.as_ref(), Some(&model));
+        assert_eq!(restored.engine.config.profile.context, 4096);
+        assert_eq!(restored.engine.config.profile.gpu_layers, 12);
+        assert_eq!(restored.reasoning_mode, ReasoningMode::Deep);
+        assert!(restored.show_reasoning);
+        assert_eq!(restored.backend, Backend::Native);
+        assert!(!restored.engine.running());
+        assert!(!restored.busy());
+
+        let moved = models.join("renamed.gguf");
+        std::fs::rename(&model, &moved).unwrap();
+        let missing = App::at_root(Some(root.0.clone()));
+        assert!(missing.engine.config.model.is_none());
+        assert!(missing.history.iter().any(|message| message.text.contains("Saved model unavailable")));
+        send(&mut restored, "/settings reset");
+        assert_eq!(std::fs::read(&moved).unwrap().as_slice(), b"GGUF fixture");
+        assert!(restored.engine.config.model.is_none());
+        assert_eq!(settings::load(&root.0).unwrap(), Preferences::default());
+    }
+
+    #[test]
+    fn restored_catalog_is_verified_only_after_explicit_start() {
+        let root = settings::TestRoot::new();
+        let model = root.0.join(setup::FILE_NAME);
+        std::fs::write(&model, b"GGUF wrong hash").unwrap();
+        let preferences = Preferences {
+            model: Some(SavedModel::from_selection(&root.0, &model, true).unwrap()),
+            ..Preferences::default()
+        };
+        settings::save(&root.0, &preferences, false).unwrap();
+        let mut app = App::at_root(Some(root.0.clone()));
+        assert!(!app.busy());
+        assert!(!app.engine.running());
+        send(&mut app, "/engine start");
+        assert!(app.busy());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy());
+        assert!(!app.engine.running());
+        assert!(app.history.iter().any(|message| message.text.contains("SHA-256 mismatch")));
+        assert_eq!(std::fs::read(&model).unwrap().as_slice(), b"GGUF wrong hash");
+    }
+
+    #[test]
     fn setup_information_does_not_download() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         send(&mut app, "/setup");
         assert!(!app.busy());
         assert!(app.history.back().unwrap().text.contains("/setup download"));
     }
     #[test]
     fn managed_chat_requires_ready_engine() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         app.managed_native = true;
         send(&mut app, "Ahoj");
         assert!(!app.busy());
@@ -483,7 +699,7 @@ mod tests {
 
     #[test]
     fn reasoning_only_length_stream_does_not_enter_chat_history() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         app.active = Some(Active {
             job: Job::from_updates([
                 Update::Reasoning("some reasoning".into()),
@@ -511,7 +727,7 @@ mod tests {
 
     #[test]
     fn completed_turn_displays_backend_metrics_and_preserves_history() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         app.active = Some(Active {
             job: Job::from_updates([
                 Update::Text("Ahoj".into()),
@@ -539,7 +755,7 @@ mod tests {
 
     #[test]
     fn reasoning_transcript_is_hidden_until_requested() {
-        let mut app = App::new();
+        let mut app = App::at_root(None);
         app.log(MessageKind::Reasoning, "fixture");
         assert!(!app.live_messages().iter().any(|(kind, _)| *kind == MessageKind::Reasoning));
         send(&mut app, "/reasoning show");

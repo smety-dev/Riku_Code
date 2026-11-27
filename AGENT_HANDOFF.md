@@ -27,16 +27,17 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 
 ## Implementation handoff — developer
 
-- Task: SETTINGS-01
-- Revision: not started
-- Status: NOT_STARTED
-- Base / branch: not yet selected
-- Implemented: none
-- Files / design decisions: none
-- Tests run / results: none
-- Tests not run / blockers: none yet
-- Manual owner checks: see NEXT_TASK.md
-- Questions for reviewer: none
+- Task: SETTINGS-01 plus owner-requested GitHub Actions changes.
+- Revision: 1
+- Status: READY_FOR_REVIEW
+- Base / branch: main `1b2dfa48313c8f74f3285b6a11a815dd362d1c1d` / `feature/portable-settings-and-ci`. Review the PR head.
+- Implemented: explicit versioned save/reset, bounds and validation, package-relative model paths, restoration without auto-start, cancellable offline catalog verification and approximate transfer progress. A restored catalog model is rehashed on explicit engine start. Trusted manual models keep a header check at engine startup.
+- Files / design: `src/settings.rs` and App/setup/engine integration. Windows replacement uses `MoveFileExW` with replacement and write-through flags and a same-directory temporary file. Runtime path, external backend model, credentials and conversation are session-only. GitHub Actions preserves the `test-build` job, conditionally skips Cargo only for Markdown changes, and moves the single release build and existing packaging script to manual Windows Portable Preview.
+- Tests run / results: local PowerShell/Git fixtures passed documentation-only PR/push, source/mixed changes, a move across the docs boundary, an initial-push/zero-base case and manual dispatch. Static review completed.
+- Tests not run / blockers: Cargo unavailable locally. Windows Rust tests, GitHub job integration and manual preview packaging are unverified. No physical GGUF test this session.
+- Limitations: transfer ETA uses the catalog's approximate size. Existing downloads start a fresh retry where needed; resume is deferred. Explicit saves in concurrent instances use the last successfully published selection. Catalog verification is session-local and does not lock the selected file against external edits.
+- Manual owner checks: see NEXT_TASK.md. Dispatch Windows Portable Preview explicitly for a reviewable artifact, and reuse the already downloaded GGUF.
+- Questions for reviewer: confirm the required Windows check context is still `test-build`, optional packaging dispatch provides both expected artifacts, and rehash-on-start is acceptable on the target CPU.
 
 ## Status vocabulary
 

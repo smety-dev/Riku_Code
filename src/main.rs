@@ -5,6 +5,7 @@ mod engine_job;
 mod hardware;
 mod inference;
 mod mascot;
+mod settings;
 mod setup;
 mod ui;
 

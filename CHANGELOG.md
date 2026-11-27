@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Save and restore portable model, context, GPU-layer and reasoning preferences explicitly with `/settings save`.
+- Verify an existing catalog model offline with `/setup use [PATH]` and show approximate download percentage, speed and ETA during transfers.
+- Keep Windows source checks automatic, skip Cargo for documentation-only changes and build private previews on manual request.
+
 - Display backend-reported input/output token totals and generation speed for managed llama.cpp and Ollama, with explicit unavailable values and no character-based estimates.
 
 - Add per-request Auto, Fast and Deep reasoning controls for managed llama.cpp. Hide retained reasoning by default with a transcript visibility command.

@@ -38,18 +38,16 @@ The owner starts each work session. Codex implements; ChatGPT coordinates and re
 ## Known limitations / avoid duplicate work
 
 - Current CPU runtime b10897 has already been pinned and tested on one machine after updating Visual C++ Redistributable. Do not swap it arbitrarily.
-- No GPU runtime, GPU detection, model-fit estimate, persisted configuration, general model catalog, filesystem agent, autonomous command execution, or public release.
-- /setup download verifies an existing catalog model rather than overwriting it; selection and engine settings are session-only on baseline #7.
+- No GPU runtime, GPU detection, model-fit estimate, general model catalog, filesystem agent, autonomous command execution, or public release.
+- On the main baseline, /setup download verifies an existing catalog model rather than overwriting it. Portable preferences and offline catalog selection are proposed on the SETTINGS-01 branch.
 - Startup checks validate an owned runtime; readiness is not continuous health monitoring.
 - Local Cargo was unavailable in the previous Codex/ChatGPT sessions. Check availability once; use CI for independent validation and do not wait after opening PR.
 - Owner prefers credits spent on substantial implementation rather than repeated audits or CI polling.
 
-## Handoff update format
+## Latest proposed change
 
-Replace this short section with the latest factual delta after each work package (do not append unbounded chat logs).
-
-- Base / PR: documentation handoff branched from merged #7; #8 merged while preparing it; current main a6b3962.
-- Changed: AGENTS, PROJECT_STATE, ARCHITECTURE, TEST_RESULTS, NEXT_TASK, AGENT_HANDOFF.
-- Local tests: not run (documentation-only).
-- CI / manual results: #7 and #8 CI successful at snapshot; no new physical tests.
-- Next: owner merges handoff, then runs NEXT_TASK. Physical regression is still pending.
+- Base: main `1b2dfa4`. Branch: `feature/portable-settings-and-ci`.
+- Changed: portable settings and explicit save/reset, offline catalog SHA-256 selection, download estimates, Windows CI classification and manual preview workflow, associated documentation.
+- Local validation: PowerShell and Git classifier fixture passed documentation-only PR/push, source/mixed changes, a move from source into docs, and conservative checks for zero-base and manual events. Cargo unavailable.
+- CI / manual: unverified for this branch. Physical results for the earlier preview remain historical.
+- Next: independent review and a manual portable Windows check. Propose hardware inventory and runtime selection only after owner approval.
