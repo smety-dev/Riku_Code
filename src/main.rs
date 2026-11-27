@@ -1,63 +1,38 @@
+mod app;
 mod mascot;
-use std::io;
+mod ui;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::{
-    style::{Color, Style, Modifier},
-    text::{Line, Span},
-    widgets::Paragraph,
-    DefaultTerminal,
+use std::{io, time::Duration};
+
+use app::App;
+use crossterm::{
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
+    execute,
 };
+use ratatui::DefaultTerminal;
 
 fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
-
-    let result = run(&mut terminal);
-
+    let result = (|| {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        run(&mut terminal)
+    })();
+    let paste_result = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
-    result
+    result.and(paste_result)
 }
 
 fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    loop {
-        terminal.draw(|frame| {
-            let mut content = vec![
-                Line::from(Span::styled(
-                    "Riku Code",
-                    Style::default()
-                        .fg(Color::Rgb(240, 138, 57))
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(concat!(
-                    "v", env!("CARGO_PKG_VERSION"),
-                    " - Developer Preview"
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "● UI Ready",
-                    Style::default().fg(Color::Green),
-                )),
-                Line::from("AI engine: Not connected"),
-                Line::from(""),
-                Line::from("What are we building today?"),
-                Line::from(""),
-                Line::from("Esc - Exit"),
-            ];
-            let mut screen = mascot::render_fox();
-
-            screen.push(Line::from(""));
-            screen.append(&mut content);
-            let widget = Paragraph::new(screen);
-            frame.render_widget(widget, frame.area());
-        })?;
-
-        if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Esc
-            {
-                return Ok(());
+    let mut app = App::new();
+    while !app.should_quit {
+        terminal.draw(|frame| ui::render(frame, &app))?;
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) => app.handle_key(key),
+                Event::Paste(text) => app.insert_text(&text),
+                _ => {}
             }
         }
     }
+    Ok(())
 }
-
