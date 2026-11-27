@@ -18,7 +18,7 @@ Use only devices where development and execution are authorized. On a managed de
 
 ## Local chat preview
 
-Start an existing local server before sending a prompt. No server is automatically launched, downloaded or verified at startup. The Windows preview uses the system curl.exe, fixed loopback HTTP endpoints, no proxy and JSON request bodies. It does not send prompts to external AI services.
+Use a managed native server or start an existing local server before sending a prompt. No model or runtime is downloaded automatically. The Windows preview uses the system curl.exe, fixed loopback HTTP endpoints, no proxy and JSON request bodies. It does not send prompts to external AI services.
 
 **Ollama:** start Ollama normally with a model already installed. In Riku:
 
@@ -29,7 +29,19 @@ Start an existing local server before sending a prompt. No server is automatical
 Ahoj
 ```
 
-**Native llama.cpp:** obtain a compatible official llama.cpp distribution and licensed GGUF model separately. On an authorized personal computer, start the server on loopback, e.g.:
+**Managed native llama.cpp:** obtain a compatible official llama.cpp distribution (including its DLLs) and a licensed GGUF model separately. Select only trusted local files on an authorized machine. In Riku:
+
+```text
+/hardware
+/engine exe "C:\llama\llama-server.exe"
+/engine gguf "C:\models\model.gguf"
+/engine auto
+/engine start
+```
+
+Wait until the health check reports ready, then type a prompt. `/engine stop` shuts down only Riku's owned process. Closing Riku normally also stops it; abrupt termination is not yet covered by a Windows Job Object. The managed server listens on an automatically selected loopback port and uses model alias `local`; loopback is not an authentication boundary. Riku does not send the prompt if the managed server is not ready. The process is monitored for exit, not continuously health-checked after startup. Startup timeout is five minutes. Error messages report process exit, not full server logs. `/engine ctx N` accepts 1024–32768 and `/engine gpu N` accepts 0–999 (CPU=0); GPU offload requires a compatible runtime and sufficient VRAM. Default recommendations use available RAM, not GPU detection or a model-fit estimate. `/models` lists up to 50 GGUF files from the folder next to Riku; the model path is still explicitly selected. Settings are session-only.
+
+**External llama.cpp:** alternatively start the server manually on loopback, e.g.:
 
 ```powershell
 .\llama-server.exe -m "C:\models\model.gguf" --host 127.0.0.1 --port 8080
@@ -42,6 +54,8 @@ The app streams model text and separately labels reasoning only when the server 
 ### Commands
 
 - /help, /status, /clear, /quit
+- /engine, /engine status, /engine exe PATH, /engine gguf PATH, /engine auto, /engine ctx N, /engine gpu N, /engine start, /engine stop
+- /hardware, /models
 - /backend native or /backend ollama
 - /model NAME
 - /think on or /think off (Ollama)
@@ -49,4 +63,4 @@ The app streams model text and separately labels reasoning only when the server 
 
 ## Design and roadmap
 
-Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. Model downloads, native process management, tool execution and Git integration are later milestones. The actual backend integration needs a manual test with a running local model; automated tests validate parsing and UI behavior.
+Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. Automatic runtime/model downloads, GPU detection, tool execution and Git integration are later milestones. The actual backend integration needs a manual test with a running local model; automated tests validate parsing and UI behavior.

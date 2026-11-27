@@ -21,10 +21,10 @@ impl Backend {
     pub fn default_model(self) -> &'static str {
         match self { Self::Native => "local", Self::Ollama => "qwen3.5:4b" }
     }
-    fn url(self) -> &'static str {
+    fn url(self, native_port: u16) -> String {
         match self {
-            Self::Native => "http://127.0.0.1:8080/v1/chat/completions",
-            Self::Ollama => "http://127.0.0.1:11434/api/chat",
+            Self::Native => format!("http://127.0.0.1:{native_port}/v1/chat/completions"),
+            Self::Ollama => "http://127.0.0.1:11434/api/chat".into(),
         }
     }
 }
@@ -37,6 +37,7 @@ pub struct Turn {
 
 pub struct Request {
     pub backend: Backend,
+    pub native_port: u16,
     pub model: String,
     pub think: bool,
     pub history: Vec<Turn>,
@@ -159,7 +160,7 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
     command.args(["--disable", "--noproxy", "*", "--proto", "=http",
         "--connect-timeout", "5", "--max-time", "900", "--fail", "--silent",
         "--no-buffer", "--header", "Content-Type: application/json",
-        "--data-binary", "@-", request.backend.url()])
+        "--data-binary", "@-", &request.backend.url(request.native_port)])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -188,8 +189,8 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
         }
     });
     // Send the bounded JSON request over stdin, not through shell arguments.
-    let written = child.stdin.take().map(|mut stdin| stdin.write_all(body.as_bytes()));
-    let result = if !matches!(written, Some(Ok(()))) {
+    let writer = child.stdin.take().map(|mut stdin| thread::spawn(move || stdin.write_all(body.as_bytes())));
+    let result = if writer.is_none() {
         Update::Error("Unable to send local request".into())
     } else {
         'read: loop {
@@ -215,6 +216,7 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
     let _ = child.wait();
     drop(line_rx);
     let _ = reader.join();
+    if let Some(writer) = writer { let _ = writer.join(); }
     result
 }
 
@@ -243,7 +245,7 @@ mod tests {
 
     #[test]
     fn request_is_json_and_native_does_not_set_ollama_options() {
-        let mut req = Request { backend: Backend::Ollama, model: "qwen3.5:4b".into(), think: false,
+        let mut req = Request { backend: Backend::Ollama, native_port: 8080, model: "qwen3.5:4b".into(), think: false,
             history: vec![Turn { user:"previous".into(), assistant:"answer".into() }], prompt:"\"Ahoj\"\n".into() };
         let body = req.body();
         assert_eq!(body["think"], false);
