@@ -165,14 +165,14 @@ impl App {
             }
             _ if input.starts_with('/') => self.log(MessageKind::Warning, "Unknown command. Use /help."),
             _ => {
-                let native_port = if self.backend == Backend::Native && self.managed_native {
-                    let Some(port) = self.engine.port() else {
+                let managed = if self.backend == Backend::Native && self.managed_native {
+                    let Some(connection) = self.engine.connection() else {
                         self.log(MessageKind::Warning, "Managed engine is not ready. Use /engine start or /backend native for an external server.");
                         return;
                     };
-                    port
-                } else { 8080 };
-                let request = Request { backend: self.backend, native_port, model: self.model.clone(), think: self.think,
+                    Some(connection)
+                } else { None };
+                let request = Request { backend: self.backend, managed, model: self.model.clone(), think: self.think,
                     history: self.turns.iter().cloned().collect(), prompt: input.into() };
                 self.active = Some(Active { job: Job::start(request), prompt: input.into(),
                     started: Instant::now(), answer: String::new(), reasoning: String::new(), cancelling: false });
