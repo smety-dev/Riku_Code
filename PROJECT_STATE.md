@@ -28,6 +28,8 @@ Physical Windows laptop test verified launch, rendering, CPU/RAM detection, veri
 
 ## Current work and next sequence
 
+The owner starts each work session. Codex implements; ChatGPT coordinates and reviews. Read AGENT_HANDOFF.md for the active two-way mailbox and PR revision protocol.
+
 1. Owner/reviewer: PR #8 is merged; test the latest successful main preview with the existing GGUF offline. Report concrete timings and token metrics. Do not require a repeat 3 GB download.
 2. NEXT_TASK.md: persistent portable preferences and safe existing-model selection (independent of real-model runtime changes, but based on latest merged main).
 3. After that: hardware inventory including GPU/VRAM detection; verified runtime variants and actual GPU acceleration on supported hardware; model recommendations and broader catalog.
@@ -47,7 +49,7 @@ Physical Windows laptop test verified launch, rendering, CPU/RAM detection, veri
 Replace this short section with the latest factual delta after each work package (do not append unbounded chat logs).
 
 - Base / PR: documentation handoff branched from merged #7; #8 merged while preparing it; current main a6b3962.
-- Changed: AGENTS, PROJECT_STATE, ARCHITECTURE, TEST_RESULTS, NEXT_TASK.
+- Changed: AGENTS, PROJECT_STATE, ARCHITECTURE, TEST_RESULTS, NEXT_TASK, AGENT_HANDOFF.
 - Local tests: not run (documentation-only).
 - CI / manual results: #7 and #8 CI successful at snapshot; no new physical tests.
 - Next: owner merges handoff, then runs NEXT_TASK. Physical regression is still pending.
