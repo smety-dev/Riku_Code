@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, Job, Request, Turn, Update}, setup::{self, Download}};
+use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, Turn, Update}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -24,6 +24,9 @@ struct Active {
     answer: String,
     reasoning: String,
     cancelling: bool,
+    finish: Option<FinishReason>,
+    first_output: Option<Duration>,
+    first_answer: Option<Duration>,
 }
 
 pub struct App {
@@ -32,7 +35,8 @@ pub struct App {
     pub should_quit: bool,
     pub backend: Backend,
     pub model: String,
-    pub think: bool,
+    reasoning_mode: ReasoningMode,
+    show_reasoning: bool,
     active: Option<Active>,
     download: Option<Download>,
     engine: Manager,
@@ -46,7 +50,7 @@ impl App {
     pub fn new() -> Self {
         let mut app = Self {
             input: String::new(), history: VecDeque::new(), should_quit: false,
-            backend: Backend::Native, model: Backend::Native.default_model().into(), think: false,
+            backend: Backend::Native, model: Backend::Native.default_model().into(), reasoning_mode: ReasoningMode::Auto, show_reasoning: false,
             active: None, download: None, engine: Manager::new(), managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
         app.log(MessageKind::Info, "/setup for first-time native setup; /hardware for CPU recommendation; /backend ollama to use Ollama.");
@@ -62,6 +66,13 @@ impl App {
         if self.backend == Backend::Native && self.managed_native { self.engine.status() }
         else { "External local server · not checked".into() }
     }
+    pub fn reasoning_status(&self) -> &'static str {
+        if self.backend == Backend::Native && !self.managed_native {
+            "Server settings"
+        } else {
+            self.reasoning_mode.label()
+        }
+    }
     pub fn activity(&self) -> String {
         if let Some(download) = &self.download { return download.status(); }
         match &self.active {
@@ -70,13 +81,13 @@ impl App {
                     else if !a.reasoning.is_empty() { "Model reasoning" } else { "Waiting for local server" };
                 format!("{phase} · {}s · {} chars", a.started.elapsed().as_secs(), a.answer.chars().count())
             }
-            None => "Idle · server not continuously monitored".into(),
+            None => "Idle".into(),
         }
     }
     pub fn live_messages(&self) -> Vec<(MessageKind, &str)> {
-        let mut lines: Vec<_> = self.history.iter().map(|m| (m.kind, m.text.as_str())).collect();
+        let mut lines: Vec<_> = self.history.iter().filter(|m| self.show_reasoning || m.kind != MessageKind::Reasoning).map(|m| (m.kind, m.text.as_str())).collect();
         if let Some(a) = &self.active {
-            if !a.reasoning.is_empty() { lines.push((MessageKind::Reasoning, &a.reasoning)); }
+            if self.show_reasoning && !a.reasoning.is_empty() { lines.push((MessageKind::Reasoning, &a.reasoning)); }
             if !a.answer.is_empty() { lines.push((MessageKind::Assistant, &a.answer)); }
         }
         lines
@@ -125,9 +136,9 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/setup - first-time setup | /engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think on|off (Ollama) | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
-            "/status" => self.log(MessageKind::Info, format!("{} · {} · thinking {} (Ollama only). {}",
-                self.backend.name(), self.model, if self.think { "on" } else { "off" }, self.engine_status())),
+                "/setup - first-time setup | /engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+            "/status" => self.log(MessageKind::Info, format!("{} · {} · Reasoning: {}. {}",
+                self.backend.name(), self.model, self.reasoning_status(), self.engine_status())),
             "/hardware" => self.log(MessageKind::Info, Hardware::detect().summary()),
             "/setup" => {
                 let engine = if self.engine.config.binary.is_file() { "Engine executable found (not yet verified)." } else { "Engine missing. Use the private portable CPU package or /engine exe PATH." };
@@ -150,8 +161,17 @@ impl App {
             "/quit" => self.should_quit = true,
             "/backend native" => self.set_backend(Backend::Native),
             "/backend ollama" => self.set_backend(Backend::Ollama),
-            "/think on" => { self.think = true; self.log(MessageKind::Info, "Ollama thinking requested. Native thinking is controlled by llama-server."); }
-            "/think off" => { self.think = false; self.log(MessageKind::Info, "Ollama thinking disabled when supported."); }
+            "/think auto" => self.set_reasoning(ReasoningMode::Auto),
+            "/think fast" | "/think off" => self.set_reasoning(ReasoningMode::Fast),
+            "/think deep" | "/think on" => self.set_reasoning(ReasoningMode::Deep),
+            "/reasoning show" => {
+                self.show_reasoning = true;
+                self.log(MessageKind::Info, "Reasoning transcript visible.");
+            }
+            "/reasoning hide" => {
+                self.show_reasoning = false;
+                self.log(MessageKind::Info, "Reasoning transcript hidden.");
+            }
             _ if input.starts_with("/model ") => {
                 if self.backend == Backend::Native && self.managed_native {
                     self.log(MessageKind::Warning, "Managed engine uses alias local. Select its GGUF with /engine gguf PATH while stopped.");
@@ -172,11 +192,22 @@ impl App {
                     };
                     Some(connection)
                 } else { None };
-                let request = Request { backend: self.backend, managed, model: self.model.clone(), think: self.think,
+                let request = Request { backend: self.backend, managed, model: self.model.clone(), reasoning: self.reasoning_mode,
                     history: self.turns.iter().cloned().collect(), prompt: input.into() };
+                let started = Instant::now();
                 self.active = Some(Active { job: Job::start(request), prompt: input.into(),
-                    started: Instant::now(), answer: String::new(), reasoning: String::new(), cancelling: false });
+                    started, answer: String::new(), reasoning: String::new(), cancelling: false,
+                    finish: None, first_output: None, first_answer: None });
             }
+        }
+    }
+
+    fn set_reasoning(&mut self, mode: ReasoningMode) {
+        self.reasoning_mode = mode;
+        if self.backend == Backend::Native && !self.managed_native {
+            self.log(MessageKind::Info, format!("{} saved. External llama.cpp uses its server settings.", mode.label()));
+        } else {
+            self.log(MessageKind::Info, format!("Reasoning mode: {}.", mode.label()));
         }
     }
 
@@ -268,23 +299,37 @@ impl App {
             // Bound work per UI frame even if the backend produces a fast stream.
             for _ in 0..128 {
                 match active.job.rx.try_recv() {
-                    Ok(Update::Text(s)) => append_bounded(&mut active.answer, &s),
-                    Ok(Update::Reasoning(s)) => append_bounded(&mut active.reasoning, &s),
+                    Ok(Update::Text(s)) => {
+                        if !s.trim().is_empty() {
+                            let elapsed = active.started.elapsed();
+                            active.first_output.get_or_insert(elapsed);
+                            active.first_answer.get_or_insert(elapsed);
+                        }
+                        if !append_bounded(&mut active.answer, &s) {
+                            active.job.cancel();
+                            terminal = Some(Update::Error("Answer truncated at Riku's response size limit. Partial output stays out of chat context.".into()));
+                            break;
+                        }
+                    }
+                    Ok(Update::Reasoning(s)) => {
+                        if !s.trim().is_empty() {
+                            active.first_output.get_or_insert(active.started.elapsed());
+                        }
+                        append_bounded(&mut active.reasoning, &s);
+                    }
+                    Ok(Update::Finish(reason)) => active.finish = Some(reason),
                     Ok(update) => { terminal = Some(update); break; }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         terminal = Some(Update::Error("Inference worker stopped unexpectedly.".into())); break;
                     }
                 }
-                if active.answer.len() >= RESPONSE_LIMIT || active.reasoning.len() >= RESPONSE_LIMIT {
-                    active.job.cancel();
-                    terminal = Some(Update::Error("Response size limit reached.".into())); break;
-                }
             }
         }
         if let Some(update) = terminal {
             if let Some(active) = self.active.take() {
-                let completed = update == Update::Done && !active.cancelling;
+                let result = completion(update, active.finish, &active.answer, active.cancelling);
+                let completed = result.is_ok();
                 if !active.reasoning.is_empty() { self.log(MessageKind::Reasoning, active.reasoning.clone()); }
                 if !active.answer.is_empty() { self.log(MessageKind::Assistant, active.answer.clone()); }
                 if completed && !active.answer.is_empty() {
@@ -293,12 +338,15 @@ impl App {
                         self.turns.pop_front();
                     }
                 }
-                match update {
-                    Update::Done if completed => self.log(MessageKind::Info, format!("Stream completed in {:.1}s", active.started.elapsed().as_secs_f32())),
-                    Update::Done | Update::Cancelled => self.log(MessageKind::Warning, "Generation cancelled; partial output not added to model context."),
-                    Update::Error(error) => self.log(MessageKind::Warning, error),
-                    _ => {}
-                }
+                let timing = |time: Option<Duration>| {
+                    time.map_or_else(|| "unavailable".into(), |time| format!("{:.1}s", time.as_secs_f32()))
+                };
+                let (kind, label) = match result {
+                    Ok(()) => (MessageKind::Info, "Response complete".into()),
+                    Err(error) => (MessageKind::Warning, error),
+                };
+                self.log(kind, format!("{label} · total {:.1}s · first output {} · first answer {}",
+                    active.started.elapsed().as_secs_f32(), timing(active.first_output), timing(active.first_answer)));
             }
             self.last_activity = Instant::now();
         }
@@ -310,11 +358,30 @@ impl App {
     }
 }
 
-fn append_bounded(target: &mut String, value: &str) {
+fn completion(update: Update, reason: Option<FinishReason>, answer: &str, cancelling: bool) -> Result<(), String> {
+    if cancelling || update == Update::Cancelled {
+        return Err("Generation cancelled. Partial output stays out of chat context.".into());
+    }
+    match update {
+        Update::Error(error) => Err(error),
+        Update::Done if reason == Some(FinishReason::Length) => Err(if answer.trim().is_empty() {
+            "Generation stopped at a length limit before a final answer. Try Fast mode, a shorter prompt, or /clear."
+        } else {
+            "Answer truncated at a length limit. Partial output stays out of chat context."
+        }.into()),
+        Update::Done if answer.trim().is_empty() => Err("Generation ended without a final answer. Try Fast mode or a shorter prompt.".into()),
+        Update::Done if reason == Some(FinishReason::Other) => Err("The server stopped without confirming a complete answer.".into()),
+        Update::Done => Ok(()),
+        _ => Err("Generation did not complete.".into()),
+    }
+}
+
+fn append_bounded(target: &mut String, value: &str) -> bool {
     for c in value.chars() {
-        if target.len() + c.len_utf8() > RESPONSE_LIMIT { break; }
+        if target.len() + c.len_utf8() > RESPONSE_LIMIT { return false; }
         target.push(c);
     }
+    true
 }
 
 fn mood_at(elapsed: Duration) -> Mood {
@@ -343,7 +410,7 @@ mod tests {
         let mut app = App::new();
         send(&mut app, "/backend ollama"); assert_eq!(app.backend, Backend::Ollama);
         send(&mut app, "/model test:4b"); assert_eq!(app.model, "test:4b");
-        send(&mut app, "/think on"); assert!(app.think);
+        send(&mut app, "/think on"); assert_eq!(app.reasoning_mode, ReasoningMode::Deep);
         send(&mut app, "/backend native"); assert_eq!(app.model, "local");
     }
     #[test]
@@ -398,6 +465,53 @@ mod tests {
         assert!(!app.busy());
         assert!(app.history.back().unwrap().text.contains("not ready"));
     }
+    #[test]
+    fn completion_distinguishes_empty_truncated_and_cancelled_responses() {
+        let reasoning_only = completion(Update::Done, Some(FinishReason::Length), "", false).unwrap_err();
+        assert!(reasoning_only.contains("length limit before a final answer"));
+        assert!(completion(Update::Done, Some(FinishReason::Length), "partial", false).is_err());
+        assert!(completion(Update::Done, Some(FinishReason::Stop), "  ", false).is_err());
+        assert!(completion(Update::Done, Some(FinishReason::Stop), "answer", false).is_ok());
+        assert!(completion(Update::Done, Some(FinishReason::Stop), "answer", true).unwrap_err().contains("cancelled"));
+        assert!(completion(Update::Cancelled, None, "partial", false).is_err());
+    }
+
+    #[test]
+    fn reasoning_only_length_stream_does_not_enter_chat_history() {
+        let mut app = App::new();
+        app.active = Some(Active {
+            job: Job::from_updates([
+                Update::Reasoning("some reasoning".into()),
+                Update::Finish(FinishReason::Length),
+                Update::Done,
+            ]),
+            prompt: "write a short program".into(),
+            started: Instant::now(),
+            answer: String::new(),
+            reasoning: String::new(),
+            cancelling: false,
+            finish: None,
+            first_output: None,
+            first_answer: None,
+        });
+        app.tick();
+        assert!(app.turns.is_empty());
+        assert!(!app.busy());
+        let last = app.history.back().unwrap();
+        assert_eq!(last.kind, MessageKind::Warning);
+        assert!(last.text.contains("length limit before a final answer"));
+        assert!(last.text.contains("first answer unavailable"));
+    }
+
+    #[test]
+    fn reasoning_transcript_is_hidden_until_requested() {
+        let mut app = App::new();
+        app.log(MessageKind::Reasoning, "fixture");
+        assert!(!app.live_messages().iter().any(|(kind, _)| *kind == MessageKind::Reasoning));
+        send(&mut app, "/reasoning show");
+        assert!(app.live_messages().iter().any(|(kind, _)| *kind == MessageKind::Reasoning));
+    }
+
     #[test]
     fn bounded_unicode_output() {
         let mut s = "x".repeat(RESPONSE_LIMIT - 1);

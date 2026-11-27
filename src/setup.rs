@@ -103,7 +103,12 @@ fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &Atom
         bytes.store(len, Ordering::Relaxed);
         if len > MAX_BYTES { return Err("Download exceeded size limit.".into()); }
         if let Some(status) = transfer.0.try_wait().map_err(|e| e.to_string())? {
-            if !status.success() { return Err(format!("Download failed ({status}). Check network and disk space.")); }
+            if !status.success() {
+                if status.code() == Some(28) {
+                    return Err("Model download timed out. Check your connection and retry /setup download. The retry starts a fresh verified download.".into());
+                }
+                return Err(format!("Download failed ({status}). Check network and disk space, then retry /setup download."));
+            }
             break;
         }
         thread::sleep(Duration::from_millis(200));
