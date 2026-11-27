@@ -1,4 +1,5 @@
 mod app;
+mod inference;
 mod mascot;
 mod ui;
 
@@ -25,6 +26,7 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let mut app = App::new();
     while !app.should_quit {
+        app.tick();
         terminal.draw(|frame| ui::render(frame, &app))?;
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
