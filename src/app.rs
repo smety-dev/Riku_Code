@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, Job, Request, Turn, Update}};
+use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, Job, Request, Turn, Update}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -34,6 +34,7 @@ pub struct App {
     pub model: String,
     pub think: bool,
     active: Option<Active>,
+    download: Option<Download>,
     engine: Manager,
     managed_native: bool,
     turns: VecDeque<Turn>,
@@ -46,22 +47,23 @@ impl App {
         let mut app = Self {
             input: String::new(), history: VecDeque::new(), should_quit: false,
             backend: Backend::Native, model: Backend::Native.default_model().into(), think: false,
-            active: None, engine: Manager::new(), managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
+            active: None, download: None, engine: Manager::new(), managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
-        app.log(MessageKind::Info, "/engine for native setup; /hardware for a CPU recommendation; /backend ollama to use Ollama.");
+        app.log(MessageKind::Info, "/setup for first-time native setup; /hardware for CPU recommendation; /backend ollama to use Ollama.");
         app
     }
 
     pub fn mood(&self) -> Mood {
-        if self.active.is_some() || self.engine.starting() { mood_at(Duration::from_millis(self.last_activity.elapsed().as_millis() as u64 % 4000)) }
+        if self.busy() || self.engine.starting() { mood_at(Duration::from_millis(self.last_activity.elapsed().as_millis() as u64 % 4000)) }
         else { mood_at(self.last_activity.elapsed()) }
     }
-    pub fn busy(&self) -> bool { self.active.is_some() }
+    pub fn busy(&self) -> bool { self.active.is_some() || self.download.is_some() }
     pub fn engine_status(&self) -> String {
         if self.backend == Backend::Native && self.managed_native { self.engine.status() }
         else { "External local server · not checked".into() }
     }
     pub fn activity(&self) -> String {
+        if let Some(download) = &self.download { return download.status(); }
         match &self.active {
             Some(a) => {
                 let phase = if a.cancelling { "Cancelling" } else if !a.answer.is_empty() { "Generating" }
@@ -98,6 +100,8 @@ impl App {
             if let Some(a) = &mut self.active {
                 a.cancelling = true;
                 a.job.cancel();
+            } else if let Some(download) = &self.download {
+                download.cancel();
             } else if self.engine.starting() {
                 self.engine.stop();
             } else { self.should_quit = true; }
@@ -121,10 +125,24 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think on|off (Ollama) | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+                "/setup - first-time setup | /engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think on|off (Ollama) | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
             "/status" => self.log(MessageKind::Info, format!("{} · {} · thinking {} (Ollama only). {}",
                 self.backend.name(), self.model, if self.think { "on" } else { "off" }, self.engine_status())),
             "/hardware" => self.log(MessageKind::Info, Hardware::detect().summary()),
+            "/setup" => {
+                let engine = if self.engine.config.binary.is_file() { "Engine executable found (not yet verified)." } else { "Engine missing. Use the private portable CPU package or /engine exe PATH." };
+                self.log(MessageKind::Info, format!("{engine}\n{}\n{}\nAfter verification, use /engine start. /setup download requires about 4 GB free disk and internet.", setup::description(), Hardware::detect().summary()));
+            }
+            "/setup download" => {
+                if self.engine.running() {
+                    self.log(MessageKind::Warning, "Stop the managed engine first.");
+                    return;
+                }
+                match Download::start(engine::package_root().join("models")) {
+                    Ok(download) => { self.download = Some(download); self.log(MessageKind::Info, "Model download requested. Esc cancels. Existing files are not overwritten."); }
+                    Err(error) => self.log(MessageKind::Warning, error),
+                }
+            }
             "/models" => self.log(MessageKind::Info, engine::discover_models()),
             "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
             _ if input.starts_with("/engine ") => self.engine_command(&input[8..]),
@@ -215,6 +233,22 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        let downloaded = self.download.as_ref().and_then(|download| match download.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("Model download worker ended unexpectedly.".into())),
+            Err(TryRecvError::Empty) => None,
+        });
+        if let Some(result) = downloaded {
+            self.download.take();
+            match result {
+                Ok(path) => {
+                    self.engine.config.model = Some(path);
+                    self.log(MessageKind::Info, "Model SHA-256 verified and selected. Use /engine start when ready.");
+                }
+                Err(error) => self.log(MessageKind::Warning, error),
+            }
+            self.last_activity = Instant::now();
+        }
         if let Some(event) = self.engine.tick() {
             match event {
                 Ok(message) => self.log(MessageKind::Info, message),
@@ -348,6 +382,13 @@ mod tests {
         send(&mut app, "/engine gguf \"some folder/model.gguf\"");
         assert_eq!(app.engine.config.model.as_deref(), Some(std::path::Path::new("some folder/model.gguf")));
         assert!(!app.engine.running());
+    }
+    #[test]
+    fn setup_information_does_not_download() {
+        let mut app = App::new();
+        send(&mut app, "/setup");
+        assert!(!app.busy());
+        assert!(app.history.back().unwrap().text.contains("/setup download"));
     }
     #[test]
     fn managed_chat_requires_ready_engine() {

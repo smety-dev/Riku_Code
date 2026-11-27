@@ -3,6 +3,7 @@ mod engine;
 mod hardware;
 mod inference;
 mod mascot;
+mod setup;
 mod ui;
 
 use std::{io, time::Duration};

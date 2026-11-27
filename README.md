@@ -2,7 +2,7 @@
 
 A local terminal-first coding and game modding agent in development. Written in Rust.
 
-**Status: private developer preview (v0.1.0).** Interactive terminal, animated pixel fox, basic local streaming chat and commands. Not yet a repository-writing coding agent. No model or inference runtime is bundled. No public release.
+**Status: private developer preview (v0.1.0).** Interactive terminal, animated pixel fox, basic local streaming chat and commands. Not yet a repository-writing coding agent. The private portable CPU preview bundles a pinned llama.cpp runtime but not model weights. No public release.
 
 ## Development
 
@@ -16,9 +16,22 @@ cargo run --locked
 
 Use only devices where development and execution are authorized. On a managed device where execution is denied, ask IT or test on an authorized personal machine. The CI artifact is an unsigned preview, not a production release.
 
+## Portable CPU preview (private)
+
+Download the private CI artifact named Riku-Code-v0.1.0-Windows-x64-CPU-portable, extract the inner ZIP and run riku-code.exe on an authorized personal computer. The package contains the pinned CPU runtime, not GGUF weights. In the terminal:
+
+```text
+/setup
+/setup download
+/engine start
+Ahoj
+```
+
+Wait for successful SHA-256 verification and model readiness between commands. /setup download explicitly downloads approximately 3.03 GB from Hugging Face; no download at startup. It needs around 4.1 GB of free storage, an internet connection, and a filesystem supporting hard links (e.g. NTFS). Existing model files are verified but never overwritten; cancellation removes the temporary download on normal exit. Use /engine gguf PATH instead to select a model you already have. CPU profile only; GPU runtime and broader recommendations are still planned. Model execution and hardware compatibility remain manually unverified. See [THIRD_PARTY.md](THIRD_PARTY.md).
+
 ## Local chat preview
 
-Use a managed native server or start an existing local server before sending a prompt. No model or runtime is downloaded automatically. The Windows preview uses the system curl.exe, fixed loopback HTTP endpoints, no proxy and JSON request bodies. It does not send prompts to external AI services.
+Use a managed native server or start an existing local server before sending a prompt. No model or runtime is downloaded automatically at startup. The Windows preview uses the system curl.exe, fixed loopback HTTP endpoints, no proxy and JSON request bodies. It does not send prompts to external AI services.
 
 **Ollama:** start Ollama normally with a model already installed. In Riku:
 
@@ -55,7 +68,7 @@ The app streams model text and separately labels reasoning only when the server 
 
 - /help, /status, /clear, /quit
 - /engine, /engine status, /engine exe PATH, /engine gguf PATH, /engine auto, /engine ctx N, /engine gpu N, /engine start, /engine stop
-- /hardware, /models
+- /hardware, /models, /setup, /setup download
 - /backend native or /backend ollama
 - /model NAME
 - /think on or /think off (Ollama)
@@ -63,4 +76,4 @@ The app streams model text and separately labels reasoning only when the server 
 
 ## Design and roadmap
 
-Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. Automatic runtime/model downloads, GPU detection, tool execution and Git integration are later milestones. The actual backend integration needs a manual test with a running local model; automated tests validate parsing and UI behavior.
+Dark terminal, orange accents, original pixel fox, no tagline. Ratatui and Crossterm. See [ROADMAP.md](ROADMAP.md). Model and runtime distribution licenses and the final public product name must be reviewed before publication. GPU detection, additional model catalog entries, tool execution and Git integration are later milestones. The actual backend integration needs a manual test with a running local model; automated tests validate parsing and UI behavior.
