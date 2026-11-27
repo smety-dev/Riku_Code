@@ -9,6 +9,8 @@ use std::{
 };
 use serde_json::{Value, json};
 
+use crate::engine::Connection;
+
 const WIRE_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub struct Turn {
 
 pub struct Request {
     pub backend: Backend,
-    pub native_port: u16,
+    pub managed: Option<Connection>,
     pub model: String,
     pub think: bool,
     pub history: Vec<Turn>,
@@ -154,13 +156,27 @@ pub(crate) fn curl_path() -> std::path::PathBuf {
     { std::path::PathBuf::from("curl") }
 }
 
+// curl reads the header and JSON from its private stdin pipe. Escape both curl
+// config metacharacters after JSON serialization, which escapes line breaks.
+fn authenticated_curl_input(body: &str, api_key: &str) -> String {
+    let body = body.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("header = \"Authorization: Bearer {api_key}\"\ndata-binary = \"{body}\"\n")
+}
+
 fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update {
     if cancel.load(Ordering::Relaxed) { return Update::Cancelled; }
+    let managed = request.managed.as_ref().filter(|_| request.backend == Backend::Native);
+    let port = managed.map_or(8080, |connection| connection.port);
     let mut command = Command::new(curl_path());
     command.args(["--disable", "--noproxy", "*", "--proto", "=http",
         "--connect-timeout", "5", "--max-time", "900", "--fail", "--silent",
-        "--no-buffer", "--header", "Content-Type: application/json",
-        "--data-binary", "@-", &request.backend.url(request.native_port)])
+        "--no-buffer", "--header", "Content-Type: application/json"]);
+    if managed.is_some() {
+        command.args(["--config", "-"]);
+    } else {
+        command.args(["--data-binary", "@-"]);
+    }
+    command.arg(request.backend.url(port))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -172,6 +188,10 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
         Err(error) => return Update::Error(format!("Cannot start local HTTP transport: {error}")),
     };
     let body = request.body().to_string();
+    let input = match managed {
+        Some(connection) => authenticated_curl_input(&body, &connection.api_key),
+        None => body,
+    };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill(); let _ = child.wait();
         return Update::Error("Missing local transport output".into());
@@ -189,7 +209,7 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
         }
     });
     // Send the bounded JSON request over stdin, not through shell arguments.
-    let writer = child.stdin.take().map(|mut stdin| thread::spawn(move || stdin.write_all(body.as_bytes())));
+    let writer = child.stdin.take().map(|mut stdin| thread::spawn(move || stdin.write_all(input.as_bytes())));
     let result = if writer.is_none() {
         Update::Error("Unable to send local request".into())
     } else {
@@ -225,6 +245,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_curl_input_keeps_json_on_one_config_line() {
+        let body = json!({"prompt": "line 1\nurl = \"http://example.invalid\"\\path"}).to_string();
+        let input = authenticated_curl_input(&body, "fixture-key");
+        let lines: Vec<_> = input.lines().collect();
+        assert_eq!(lines, [
+            r#"header = "Authorization: Bearer fixture-key""#,
+            r#"data-binary = "{\"prompt\":\"line 1\\nurl = \\\"http://example.invalid\\\"\\\\path\"}""#,
+        ]);
+    }
+
+    #[test]
     fn native_stream_and_completion() {
         assert_eq!(decode(Backend::Native, r#"data: {"choices":[{"delta":{"content":"Ahoj"}}]}"#).unwrap(), vec![Update::Text("Ahoj".into())]);
         assert_eq!(decode(Backend::Native, "data: [DONE]").unwrap(), vec![Update::Done]);
@@ -245,7 +276,7 @@ mod tests {
 
     #[test]
     fn request_is_json_and_native_does_not_set_ollama_options() {
-        let mut req = Request { backend: Backend::Ollama, native_port: 8080, model: "qwen3.5:4b".into(), think: false,
+        let mut req = Request { backend: Backend::Ollama, managed: None, model: "qwen3.5:4b".into(), think: false,
             history: vec![Turn { user:"previous".into(), assistant:"answer".into() }], prompt:"\"Ahoj\"\n".into() };
         let body = req.body();
         assert_eq!(body["think"], false);

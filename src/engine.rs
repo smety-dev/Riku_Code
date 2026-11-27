@@ -13,6 +13,8 @@ use std::{
 };
 
 use crate::hardware::{Hardware, Profile};
+#[cfg(windows)]
+use crate::engine_job::EngineJob;
 
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -106,10 +108,16 @@ pub fn input_path(value: &str) -> PathBuf {
     PathBuf::from(value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State { Stopped, Starting, Ready(u16), Stopping, Failed }
+#[derive(Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub port: u16,
+    pub api_key: Arc<str>,
+}
 
-enum Event { Ready(u16), End(Result<(), String>) }
+#[derive(PartialEq, Eq)]
+enum State { Stopped, Starting, Ready(Connection), Stopping, Failed }
+
+enum Event { Ready(Connection), End(Result<(), String>) }
 
 struct Task {
     cancel: Arc<AtomicBool>,
@@ -137,15 +145,15 @@ impl Manager {
 
     pub fn running(&self) -> bool { self.task.is_some() }
     pub fn starting(&self) -> bool { self.state == State::Starting }
-    pub fn port(&self) -> Option<u16> {
-        if let State::Ready(port) = self.state { Some(port) } else { None }
+    pub fn connection(&self) -> Option<Connection> {
+        if let State::Ready(connection) = &self.state { Some(connection.clone()) } else { None }
     }
 
     pub fn status(&self) -> String {
-        match self.state {
+        match &self.state {
             State::Stopped => "Managed engine stopped".into(),
             State::Starting => format!("Loading local model · {}s", self.started.map_or(0, |s| s.elapsed().as_secs())),
-            State::Ready(port) => format!("Managed engine ready · 127.0.0.1:{port}"),
+            State::Ready(connection) => format!("Managed engine ready · 127.0.0.1:{}", connection.port),
             State::Stopping => "Stopping managed engine".into(),
             State::Failed => "Managed engine failed · see transcript".into(),
         }
@@ -178,9 +186,10 @@ impl Manager {
     pub fn tick(&mut self) -> Option<Result<String, String>> {
         let task = self.task.as_ref()?;
         match task.rx.try_recv() {
-            Ok(Event::Ready(port)) if self.state == State::Starting => {
-                self.state = State::Ready(port);
-                Some(Ok(format!("Model loaded: local server passed its health check on 127.0.0.1:{port}.")))
+            Ok(Event::Ready(connection)) if self.state == State::Starting => {
+                let port = connection.port;
+                self.state = State::Ready(connection);
+                Some(Ok(format!("Model loaded: authenticated local server ready on 127.0.0.1:{port}.")))
             }
             Ok(Event::Ready(_)) | Err(TryRecvError::Empty) => None,
             Ok(Event::End(result)) => {
@@ -213,7 +222,9 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     // A small bind race remains; this is not an authentication boundary.
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Cannot reserve local port: {e}"))?;
     let port = reservation.local_addr().map_err(|e| e.to_string())?.port();
+    let api_key = new_api_key().map_err(|error| format!("Cannot generate a local engine API key: {error}"))?;
     let mut command = Command::new(&binary);
+    command.env("LLAMA_API_KEY", api_key.as_ref()).env_remove("LLAMA_ARG_API_KEY_FILE");
     command.arg("-m").arg(&model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
             "--alias", "local", "--ctx-size", &config.profile.context.to_string(),
@@ -225,8 +236,17 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    #[cfg(windows)]
+    let job = EngineJob::new().map_err(|e| format!("Cannot create Windows engine job: {e}"))?;
     drop(reservation);
     let mut child = OwnedChild(command.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
+    #[cfg(windows)]
+    if let Err(error) = job.attach(&child.0) {
+        if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
+            return Err(engine_exit_message(status, false));
+        }
+        return Err(format!("Cannot attach llama-server to the Windows engine job: {error}"));
+    }
     let started = Instant::now();
     let mut ready = false;
     loop {
@@ -242,12 +262,12 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
                     START_TIMEOUT.as_secs(), config.profile.context
                 ));
             }
-            if healthy(port, remaining.min(PROBE_TIMEOUT)) {
+            if engine_ready(port, &api_key, remaining.min(PROBE_TIMEOUT))? {
                 if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
                     return Err(engine_exit_message(status, false));
                 }
                 ready = true;
-                if tx.send(Event::Ready(port)).is_err() { return Ok(()); }
+                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() })).is_err() { return Ok(()); }
             }
         }
         let wait = if ready {
@@ -283,39 +303,96 @@ fn windows_exit_hint(code: i32) -> Option<&'static str> {
     }
 }
 
-fn healthy(port: u16, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else { return false; };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err()
-        || stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() {
-        return false;
+fn new_api_key() -> std::io::Result<Arc<str>> {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        // SAFETY: the system RNG needs no provider handle and the buffer is writable.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::other(format!("Windows RNG status 0x{:08X}", status as u32)));
+        }
     }
-    read_health_status(&mut stream, deadline)
+    #[cfg(not(windows))]
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+
+    use std::fmt::Write as _;
+    let mut key = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(key, "{byte:02x}");
+    }
+    Ok(key.into())
 }
 
-fn read_health_status(stream: &mut TcpStream, deadline: Instant) -> bool {
+fn engine_ready(port: u16, api_key: &str, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    if probe_status(port, "/health", None, deadline) != Some(200) {
+        return Ok(false);
+    }
+    match probe_status(port, "/v1/models", None, deadline) {
+        Some(401) => {}
+        None => return Ok(false),
+        Some(status) => return Err(format!(
+            "llama-server did not enforce authentication (unauthenticated model list returned HTTP {status}, expected 401). Use the bundled build or a compatible runtime."
+        )),
+    }
+    match probe_status(port, "/v1/models", Some(api_key), deadline) {
+        Some(200) => Ok(true),
+        None => Ok(false),
+        Some(status) => Err(format!(
+            "llama-server did not accept authenticated requests (model list returned HTTP {status}). Use the bundled build or a compatible runtime."
+        )),
+    }
+}
+
+fn probe_status(port: u16, path: &str, api_key: Option<&str>, deadline: Instant) -> Option<u16> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() { return None; }
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return None; }
+    stream.set_write_timeout(Some(remaining)).ok()?;
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(key) = api_key {
+        request.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    read_http_status(&mut stream, deadline)
+}
+
+fn read_http_status(stream: &mut TcpStream, deadline: Instant) -> Option<u16> {
     let mut line = [0; 256];
     let mut used = 0;
     while used < line.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            return false;
-        }
-        let Ok(count) = stream.read(&mut line[used..]) else { return false; };
-        if count == 0 || Instant::now() >= deadline { return false; }
+        if remaining.is_zero() { return None; }
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        let count = stream.read(&mut line[used..]).ok()?;
+        if count == 0 || Instant::now() >= deadline { return None; }
         if let Some(newline) = line[used..used + count].iter().position(|&byte| byte == b'\n') {
-            return health_status(&String::from_utf8_lossy(&line[..used + newline + 1]));
+            return http_status(&String::from_utf8_lossy(&line[..used + newline + 1]));
         }
         used += count;
     }
-    false
+    None
 }
 
-fn health_status(line: &str) -> bool {
+fn http_status(line: &str) -> Option<u16> {
     let mut parts = line.split_whitespace();
-    matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) && parts.next() == Some("200")
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) { return None; }
+    let status = parts.next()?;
+    if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    status.parse().ok()
 }
 
 #[cfg(test)]
@@ -353,10 +430,10 @@ mod tests {
     }
 
     #[test]
-    fn health_status_requires_http_200() {
-        assert!(health_status("HTTP/1.1 200 OK\r\n"));
-        assert!(!health_status("HTTP/1.1 503 Service Unavailable\r\n"));
-        assert!(!health_status("garbage 200 OK"));
+    fn parses_only_http_status_lines() {
+        assert_eq!(http_status("HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(http_status("HTTP/1.1 503 Service Unavailable\r\n"), Some(503));
+        assert_eq!(http_status("garbage 200 OK"), None);
     }
 
     #[test]
@@ -376,8 +453,56 @@ mod tests {
             }
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
-        assert!(healthy(port, PROBE_TIMEOUT));
+        assert_eq!(probe_status(port, "/health", None, Instant::now() + Duration::from_secs(2)), Some(200));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn managed_readiness_requires_authentication() {
+        for enforce_auth in [true, false] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let worker = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let requests = if enforce_auth { 3 } else { 2 };
+                for index in 0..requests {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("Fixture could not accept local probe: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut request = String::new();
+                    let mut reader = BufReader::new(&mut stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        request.push_str(&line);
+                    }
+                    assert!(request.starts_with(if index == 0 { "GET /health " } else { "GET /v1/models " }));
+                    assert_eq!(request.contains("Authorization: Bearer fixture-key\r\n"), index == 2);
+                    let status = if enforce_auth && index == 1 { "401 Unauthorized" } else { "200 OK" };
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            });
+            let result = engine_ready(port, "fixture-key", Duration::from_secs(2));
+            worker.join().unwrap();
+            if enforce_auth {
+                assert_eq!(result, Ok(true));
+            } else {
+                assert!(result.unwrap_err().contains("expected 401"));
+            }
+        }
     }
 
     #[test]
@@ -387,8 +512,8 @@ mod tests {
         let (mut server, _) = listener.accept().unwrap();
         server.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
 
-        assert!(!read_health_status(&mut client, Instant::now()));
-        assert!(read_health_status(&mut client, Instant::now() + Duration::from_secs(2)));
+        assert_eq!(read_http_status(&mut client, Instant::now()), None);
+        assert_eq!(read_http_status(&mut client, Instant::now() + Duration::from_secs(2)), Some(200));
     }
 
     #[test]
@@ -397,6 +522,6 @@ mod tests {
         manager.config.binary = PathBuf::from("missing-riku-test-engine/llama-server.exe");
         assert!(manager.config.validate().is_err());
         assert!(!manager.running());
-        assert_eq!(manager.port(), None);
+        assert!(manager.connection().is_none());
     }
 }
