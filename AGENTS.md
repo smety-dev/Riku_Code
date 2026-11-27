@@ -5,10 +5,10 @@ These are the repository owner's standing instructions for coding agents (includ
 ## Start here — do not repeat onboarding
 
 1. Start from the latest available main; inspect the working tree/branch and current commit once. Preserve existing user changes. If the environment provides a prepared checkout, do not discard it or require network access just to fetch main.
-2. Read PROJECT_STATE.md and NEXT_TASK.md. These identify the last known state, pending PRs, and the authorized work package.
+2. Read AGENT_HANDOFF.md, PROJECT_STATE.md and NEXT_TASK.md. The mailbox identifies the current task/review revision; state and task documents provide the baseline and acceptance criteria. For requested revisions, resume the existing PR branch and read its mailbox and available PR comments first.
 3. Use the relevant sections of ARCHITECTURE.md and TEST_RESULTS.md as a map and evidence. Read only the source files and tests that the current task needs. Consult README.md, ROADMAP.md and THIRD_PARTY.md only when relevant.
 4. Reconcile any material difference between these notes and the actual checkout. Code and confirmed Git state take precedence over stale notes. Do not assume a pending PR is merged. Do not repeat a repository-wide audit, historical PR review, dependency survey or identical baseline checks just because this is a new session.
-5. If the user asks to continue, execute the task in NEXT_TASK.md only. If it is already implemented, blocked on a merge, or no longer applicable, report that and do not reimplement it. Never silently move to an unrelated milestone.
+5. If the user asks to continue, execute the active authorized task in NEXT_TASK.md or its scoped correction in AGENT_HANDOFF.md only. If it is already implemented, blocked on a merge, or no longer applicable, report that and do not reimplement it. Never silently move to an unrelated milestone.
 
 ## Working style and budget
 
@@ -45,6 +45,8 @@ Riku Code is a private, Windows-first, Rust terminal application intended to bec
 - No public releases, changes to repo visibility or release credentials. No bypassing OS security policies.
 
 ## Handoff is part of every change
+
+Use AGENT_HANDOFF.md as the shared two-way communication file. Codex owns implementation and the implementation section; ChatGPT owns review, coordination and reviewer instructions. The owner no longer relays detailed findings between chats. Record the developer handoff before submission; reviewers read the PR head, not an outdated main copy. For actionable review changes resume the same PR branch, preserve reviewer notes, and update the developer section. Informational verdicts can be posted in the PR conversation without a documentation commit. See the mailbox protocol for network limitations and branch handling.
 
 Update PROJECT_STATE.md with a brief factual delta: what changed, affected files, known baseline/dependencies, tests actually run, open limitations, and proposed next task. Do not record a PR as merged until confirmed; before opening a PR describe the changes as proposed in that branch. The owner/reviewer reconciles the merge and CI status later.
 
