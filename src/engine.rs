@@ -1,0 +1,331 @@
+//! Own only a user-selected llama-server process. No shell or downloads.
+//! A private loopback port is selected per launch; unrelated processes are
+//! never terminated. Health is checked before enabling managed chat.
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crate::hardware::{Hardware, Profile};
+
+const START_TIMEOUT: Duration = Duration::from_secs(300);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Clone)]
+pub struct Config {
+    pub binary: PathBuf,
+    pub model: Option<PathBuf>,
+    pub profile: Profile,
+}
+
+impl Config {
+    fn new() -> Self {
+        let root = package_root();
+        Self {
+            binary: root.join("engine").join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }),
+            model: None,
+            profile: Hardware::detect().recommend(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!("Executable: {} | GGUF: {} | context: {} | GPU layers: {}",
+            self.binary.display(),
+            self.model.as_ref().map_or_else(|| "not selected".into(), |p| p.display().to_string()),
+            self.profile.context, self.profile.gpu_layers)
+    }
+
+    pub fn set_context(&mut self, value: &str) -> Result<(), String> {
+        self.profile.context = value.parse::<u32>().ok().filter(|n| (1024..=32768).contains(n))
+            .ok_or("Context must be 1024–32768.")?;
+        Ok(())
+    }
+    pub fn set_layers(&mut self, value: &str) -> Result<(), String> {
+        self.profile.gpu_layers = value.parse::<u32>().ok().filter(|n| *n <= 999)
+            .ok_or("GPU layers must be 0–999; 0 is CPU.")?;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(PathBuf, PathBuf), String> {
+        let binary = fs::canonicalize(&self.binary).map_err(|e| format!("Engine executable unavailable: {e}"))?;
+        let expected = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+        if !binary.is_file() || !binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(expected)) {
+            return Err(format!("Choose a trusted {expected} executable."));
+        }
+        let model = self.model.as_ref().ok_or("Select a local model using /engine gguf PATH.")?;
+        let model = fs::canonicalize(model).map_err(|e| format!("Model unavailable: {e}"))?;
+        validate_gguf(&model)?;
+        Ok((binary, model))
+    }
+}
+
+fn validate_gguf(path: &Path) -> Result<(), String> {
+    if !path.is_file() || !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
+        return Err("Choose a local .gguf file.".into());
+    }
+    let mut file = File::open(path).map_err(|e| format!("Cannot open GGUF: {e}"))?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).map_err(|e| format!("Cannot read GGUF header: {e}"))?;
+    if &magic != b"GGUF" { return Err("File does not have a GGUF header.".into()); }
+    Ok(())
+}
+
+fn package_root() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn discover_models() -> String {
+    let root = package_root().join("models");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return format!("No readable model folder at {}. Use /engine gguf PATH.", root.display()),
+    };
+    let mut models = Vec::new();
+    for entry in entries.take(500).flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) &&
+            entry.path().extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
+            models.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        if models.len() >= 50 { break; }
+    }
+    models.sort();
+    format!("{}: {}. Select with /engine gguf PATH.",
+        root.display(), if models.is_empty() { "no GGUF files".into() } else { models.join(", ") })
+}
+
+pub fn input_path(value: &str) -> PathBuf {
+    let value = value.trim();
+    PathBuf::from(value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State { Stopped, Starting, Ready(u16), Stopping, Failed }
+
+enum Event { Ready(u16), End(Result<(), String>) }
+
+struct Task {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Event>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+pub struct Manager {
+    pub config: Config,
+    state: State,
+    task: Option<Task>,
+    started: Option<Instant>,
+}
+
+impl Manager {
+    pub fn new() -> Self {
+        Self { config: Config::new(), state: State::Stopped, task: None, started: None }
+    }
+
+    pub fn running(&self) -> bool { self.task.is_some() }
+    pub fn starting(&self) -> bool { self.state == State::Starting }
+    pub fn port(&self) -> Option<u16> {
+        if let State::Ready(port) = self.state { Some(port) } else { None }
+    }
+
+    pub fn status(&self) -> String {
+        match self.state {
+            State::Stopped => "Managed engine stopped".into(),
+            State::Starting => format!("Loading local model · {}s", self.started.map_or(0, |s| s.elapsed().as_secs())),
+            State::Ready(port) => format!("Managed engine ready · 127.0.0.1:{port}"),
+            State::Stopping => "Stopping managed engine".into(),
+            State::Failed => "Managed engine failed · see transcript".into(),
+        }
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.running() { return Err("Stop the current managed engine first.".into()); }
+        let config = self.config.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new().name("riku-engine".into()).spawn(move || {
+            let result = run_engine(config, &flag, &tx);
+            let _ = tx.send(Event::End(result));
+        }).map_err(|e| format!("Cannot start engine worker: {e}"))?;
+        self.task = Some(Task { cancel, rx, worker: Some(worker) });
+        self.state = State::Starting;
+        self.started = Some(Instant::now());
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> bool {
+        if let Some(task) = &self.task {
+            task.cancel.store(true, Ordering::Relaxed);
+            self.state = State::Stopping;
+            true
+        } else { false }
+    }
+
+    pub fn tick(&mut self) -> Option<Result<String, String>> {
+        let task = self.task.as_ref()?;
+        match task.rx.try_recv() {
+            Ok(Event::Ready(port)) if self.state == State::Starting => {
+                self.state = State::Ready(port);
+                Some(Ok(format!("Model loaded: local server passed its health check on 127.0.0.1:{port}.")))
+            }
+            Ok(Event::Ready(_)) | Err(TryRecvError::Empty) => None,
+            Ok(Event::End(result)) => {
+                self.task.take();
+                self.state = if result.is_ok() { State::Stopped } else { State::Failed };
+                Some(result.map(|_| "Managed engine stopped.".into()))
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.task.take();
+                self.state = State::Failed;
+                Some(Err("Engine worker ended unexpectedly.".into()))
+            }
+        }
+    }
+}
+
+struct OwnedChild(Child);
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> Result<(), String> {
+    let (binary, model) = config.validate()?;
+    if cancel.load(Ordering::Relaxed) { return Ok(()); }
+
+    // Reserve a free loopback port, then release it immediately before spawn.
+    // A small bind race remains; this is not an authentication boundary.
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Cannot reserve local port: {e}"))?;
+    let port = reservation.local_addr().map_err(|e| e.to_string())?.port();
+    let mut command = Command::new(&binary);
+    command.arg("-m").arg(&model)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string(),
+            "--alias", "local", "--ctx-size", &config.profile.context.to_string(),
+            "--n-gpu-layers", &config.profile.gpu_layers.to_string(), "--parallel", "1"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(parent) = binary.parent() { command.current_dir(parent); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    drop(reservation);
+    let mut child = OwnedChild(command.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
+    let started = Instant::now();
+    let mut ready = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) { return Ok(()); }
+        if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
+            return Err(format!("llama-server exited ({status}). Check runtime DLLs, model compatibility and memory."));
+        }
+        if !ready {
+            if started.elapsed() >= START_TIMEOUT { return Err("Model loading timed out after 300 seconds.".into()); }
+            if healthy(port) && child.0.try_wait().map_err(|e| e.to_string())?.is_none() {
+                ready = true;
+                if tx.send(Event::Ready(port)).is_err() { return Ok(()); }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn healthy(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return false; };
+    if stream.set_read_timeout(Some(PROBE_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(PROBE_TIMEOUT)).is_err()
+        || stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_err() {
+        return false;
+    }
+    // Limit response bytes and wall-clock time even if a local listener
+    // sends a deliberately slow response.
+    let mut line = Vec::new();
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut reader = BufReader::new(stream);
+    while line.len() < 256 && Instant::now() < deadline {
+        let Ok(buffer) = reader.fill_buf() else { return false; };
+        if buffer.is_empty() { break; }
+        let take = buffer.iter().position(|b| *b == b'\n').map_or(buffer.len(), |i| i + 1).min(256 - line.len());
+        line.extend_from_slice(&buffer[..take]);
+        reader.consume(take);
+        if line.ends_with(b"\n") { break; }
+    }
+    line.ends_with(b"\n") && health_status(&String::from_utf8_lossy(&line))
+}
+
+fn health_status(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) && parts.next() == Some("200")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_values_are_bounded() {
+        let mut config = Config::new();
+        assert!(config.set_context("32769").is_err());
+        assert!(config.set_context("4096").is_ok());
+        assert!(config.set_layers("-1").is_err());
+        assert!(config.set_layers("999").is_ok());
+        assert_eq!(config.profile.context, 4096);
+    }
+
+    #[test]
+    fn quoted_path_preserves_spaces() {
+        assert_eq!(input_path("\"some folder/model.gguf\""), PathBuf::from("some folder/model.gguf"));
+    }
+
+    #[test]
+    fn health_status_requires_http_200() {
+        assert!(health_status("HTTP/1.1 200 OK\r\n"));
+        assert!(!health_status("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(!health_status("garbage 200 OK"));
+    }
+
+    #[test]
+    fn local_health_fixture() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /health "));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        assert!(healthy(port));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_engine_path_is_reported_without_launch() {
+        let mut manager = Manager::new();
+        manager.config.binary = PathBuf::from("missing-riku-test-engine/llama-server.exe");
+        assert!(manager.config.validate().is_err());
+        assert!(!manager.running());
+        assert_eq!(manager.port(), None);
+    }
+}

@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::inference::{Backend, Job, Request, Turn, Update};
+use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, Job, Request, Turn, Update}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -34,6 +34,8 @@ pub struct App {
     pub model: String,
     pub think: bool,
     active: Option<Active>,
+    engine: Manager,
+    managed_native: bool,
     turns: VecDeque<Turn>,
     last_activity: Instant,
     pub scroll: u16,
@@ -44,17 +46,21 @@ impl App {
         let mut app = Self {
             input: String::new(), history: VecDeque::new(), should_quit: false,
             backend: Backend::Native, model: Backend::Native.default_model().into(), think: false,
-            active: None, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
+            active: None, engine: Manager::new(), managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
-        app.log(MessageKind::Info, "Local server not checked. /help for commands; /backend ollama to use Ollama.");
+        app.log(MessageKind::Info, "/engine for native setup; /hardware for a CPU recommendation; /backend ollama to use Ollama.");
         app
     }
 
     pub fn mood(&self) -> Mood {
-        if self.active.is_some() { mood_at(Duration::from_millis(self.last_activity.elapsed().as_millis() as u64 % 4000)) }
+        if self.active.is_some() || self.engine.starting() { mood_at(Duration::from_millis(self.last_activity.elapsed().as_millis() as u64 % 4000)) }
         else { mood_at(self.last_activity.elapsed()) }
     }
     pub fn busy(&self) -> bool { self.active.is_some() }
+    pub fn engine_status(&self) -> String {
+        if self.backend == Backend::Native && self.managed_native { self.engine.status() }
+        else { "External local server · not checked".into() }
+    }
     pub fn activity(&self) -> String {
         match &self.active {
             Some(a) => {
@@ -92,6 +98,8 @@ impl App {
             if let Some(a) = &mut self.active {
                 a.cancelling = true;
                 a.job.cancel();
+            } else if self.engine.starting() {
+                self.engine.stop();
             } else { self.should_quit = true; }
             return;
         }
@@ -113,9 +121,13 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/backend native|ollama | /model NAME | /think on|off (Ollama) | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
-            "/status" => self.log(MessageKind::Info, format!("{} · {} · thinking {} (Ollama only). Server not continuously monitored.",
-                self.backend.name(), self.model, if self.think { "on" } else { "off" })),
+                "/engine - native setup | /hardware | /models | /backend native|ollama | /model NAME | /think on|off (Ollama) | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+            "/status" => self.log(MessageKind::Info, format!("{} · {} · thinking {} (Ollama only). {}",
+                self.backend.name(), self.model, if self.think { "on" } else { "off" }, self.engine_status())),
+            "/hardware" => self.log(MessageKind::Info, Hardware::detect().summary()),
+            "/models" => self.log(MessageKind::Info, engine::discover_models()),
+            "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
+            _ if input.starts_with("/engine ") => self.engine_command(&input[8..]),
             "/clear" => { self.history.clear(); self.turns.clear(); }
             "/quit" => self.should_quit = true,
             "/backend native" => self.set_backend(Backend::Native),
@@ -123,6 +135,10 @@ impl App {
             "/think on" => { self.think = true; self.log(MessageKind::Info, "Ollama thinking requested. Native thinking is controlled by llama-server."); }
             "/think off" => { self.think = false; self.log(MessageKind::Info, "Ollama thinking disabled when supported."); }
             _ if input.starts_with("/model ") => {
+                if self.backend == Backend::Native && self.managed_native {
+                    self.log(MessageKind::Warning, "Managed engine uses alias local. Select its GGUF with /engine gguf PATH while stopped.");
+                    return;
+                }
                 let model = input[7..].trim();
                 if !model.is_empty() && model.len() <= 128 && !model.chars().any(char::is_control) {
                     self.model = model.into(); self.turns.clear();
@@ -131,7 +147,14 @@ impl App {
             }
             _ if input.starts_with('/') => self.log(MessageKind::Warning, "Unknown command. Use /help."),
             _ => {
-                let request = Request { backend: self.backend, model: self.model.clone(), think: self.think,
+                let native_port = if self.backend == Backend::Native && self.managed_native {
+                    let Some(port) = self.engine.port() else {
+                        self.log(MessageKind::Warning, "Managed engine is not ready. Use /engine start or /backend native for an external server.");
+                        return;
+                    };
+                    port
+                } else { 8080 };
+                let request = Request { backend: self.backend, native_port, model: self.model.clone(), think: self.think,
                     history: self.turns.iter().cloned().collect(), prompt: input.into() };
                 self.active = Some(Active { job: Job::start(request), prompt: input.into(),
                     started: Instant::now(), answer: String::new(), reasoning: String::new(), cancelling: false });
@@ -140,11 +163,72 @@ impl App {
     }
 
     fn set_backend(&mut self, backend: Backend) {
+        if self.engine.running() {
+            self.log(MessageKind::Warning, "Stop the managed engine before switching backend.");
+            return;
+        }
+        self.managed_native = false;
         self.backend = backend; self.model = backend.default_model().into(); self.turns.clear();
         self.log(MessageKind::Info, format!("{} selected. Model: {}. Start the local server before sending a prompt.", backend.name(), self.model));
     }
 
+    fn engine_command(&mut self, command: &str) {
+        if command == "stop" {
+            let message = if self.engine.stop() { "Stopping owned llama-server..." } else { "No managed engine running." };
+            self.log(MessageKind::Info, message);
+            return;
+        }
+        if self.engine.running() {
+            self.log(MessageKind::Warning, "Stop the managed engine before changing settings.");
+            return;
+        }
+        let result = match command {
+            "start" => self.engine.start().map(|_| {
+                self.backend = Backend::Native;
+                self.managed_native = true;
+                self.model = "local".into();
+                self.turns.clear();
+                "Starting owned llama-server. Waiting for model readiness.".to_string()
+            }),
+            "auto" => {
+                self.engine.config.profile = Hardware::detect().recommend();
+                Ok(format!("CPU profile selected: {:?}", self.engine.config.profile))
+            }
+            _ if command.starts_with("exe ") => {
+                let path = engine::input_path(&command[4..]);
+                if path.as_os_str().is_empty() { Err("Choose an executable path.".into()) }
+                else { self.engine.config.binary = path; Ok("Executable selected. Only start trusted binaries.".into()) }
+            }
+            _ if command.starts_with("gguf ") => {
+                let path = engine::input_path(&command[5..]);
+                if path.as_os_str().is_empty() { Err("Choose a model path.".into()) }
+                else { self.engine.config.model = Some(path); Ok("GGUF selected. Header is checked at startup.".into()) }
+            }
+            _ if command.starts_with("ctx ") => self.engine.config.set_context(&command[4..]).map(|_| "Context updated.".into()),
+            _ if command.starts_with("gpu ") => self.engine.config.set_layers(&command[4..]).map(|_| "GPU layers updated. Compatibility not verified.".into()),
+            _ => Err("Unknown engine command. Use /engine.".into()),
+        };
+        match result {
+            Ok(text) => self.log(MessageKind::Info, text),
+            Err(error) => self.log(MessageKind::Warning, error),
+        }
+    }
+
     pub fn tick(&mut self) {
+        if let Some(event) = self.engine.tick() {
+            match event {
+                Ok(message) => self.log(MessageKind::Info, message),
+                Err(message) => {
+                    if let Some(active) = &mut self.active {
+                        if self.backend == Backend::Native && self.managed_native {
+                            active.cancelling = true;
+                            active.job.cancel();
+                        }
+                    }
+                    self.log(MessageKind::Warning, message);
+                }
+            }
+        }
         let mut terminal = None;
         if let Some(active) = &mut self.active {
             // Bound work per UI frame even if the backend produces a fast stream.
@@ -253,6 +337,25 @@ mod tests {
     fn escape_exits() {
         let mut app = App::new(); app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.should_quit);
+    }
+    #[test]
+    fn engine_configuration_commands_do_not_launch() {
+        let mut app = App::new();
+        send(&mut app, "/engine ctx 4096");
+        assert_eq!(app.engine.config.profile.context, 4096);
+        send(&mut app, "/engine gpu 0");
+        assert_eq!(app.engine.config.profile.gpu_layers, 0);
+        send(&mut app, "/engine gguf \"some folder/model.gguf\"");
+        assert_eq!(app.engine.config.model.as_deref(), Some(std::path::Path::new("some folder/model.gguf")));
+        assert!(!app.engine.running());
+    }
+    #[test]
+    fn managed_chat_requires_ready_engine() {
+        let mut app = App::new();
+        app.managed_native = true;
+        send(&mut app, "Ahoj");
+        assert!(!app.busy());
+        assert!(app.history.back().unwrap().text.contains("not ready"));
     }
     #[test]
     fn bounded_unicode_output() {

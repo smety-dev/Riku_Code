@@ -1,4 +1,6 @@
 mod app;
+mod engine;
+mod hardware;
 mod inference;
 mod mascot;
 mod ui;

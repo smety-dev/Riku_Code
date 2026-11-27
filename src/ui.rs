@@ -69,7 +69,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         title.extend([
             Line::from(Span::styled(status, accent(if app.busy() { ORANGE } else { GREEN }))),
             Line::from(Span::styled(format!("{} · {}", app.backend.name(), app.model), accent(MUTED))),
-            Line::from("Local chat · no file tools"),
+            Line::from(Span::styled(app.engine_status(), accent(MUTED))),
             Line::from("What are we building today?"),
         ]);
     }
