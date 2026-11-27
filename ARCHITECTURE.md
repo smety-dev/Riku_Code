@@ -1,6 +1,6 @@
 # Architecture map — private v0.1.0 preview
 
-Use this map to navigate directly to the relevant source. It describes the baseline after PR #7; inspect the latest checkout for subsequent changes. It is not an instruction to read every module.
+Use this map to navigate directly to the relevant source. It describes the baseline after PR #8; inspect the latest checkout for subsequent changes. It is not an instruction to read every module.
 
 | File | Responsibility / entry points |
 | --- | --- |
@@ -12,7 +12,7 @@ Use this map to navigate directly to the relevant source. It describes the basel
 | src/engine.rs | Config, Manager, State/Event, OwnedChild, run_engine, runtime_preflight, engine_ready, probe_status, validate_gguf, package_root, discover_models. Managed engine startup/stop and authentication. |
 | src/engine_job.rs | Windows job ownership and kill-on-close cleanup; child-fixture regression test. |
 | src/hardware.rs | Hardware::detect, RAM via GlobalMemoryStatusEx, logical CPUs, Profile and conservative CPU recommendation; no GPU inventory. |
-| src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 adds TokenMetrics and usage parsing if merged. |
+| src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 added TokenMetrics and usage parsing. |
 | src/setup.rs | Fixed GGUF catalog entry, Download::start, install, verify, temporary directories, disk-space check, atomic non-overwriting hard-link publication. |
 | .github/workflows/ | Windows CI and portable CPU artifact packaging; inspect exact current workflow only for packaging/CI tasks. |
 | README.md / THIRD_PARTY.md | User instructions, compatibility, pinned runtime/model and license/hash provenance. |
@@ -29,8 +29,8 @@ Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary fil
 
 - Bundled llama.cpp b10897, upstream sources at https://github.com/ggml-org/llama.cpp/tree/b10897.
 - Managed requests use chat_template_kwargs.enable_thinking (boolean), reasoning_budget_tokens when enabled; verified upstream in tools/server/server-common.cpp. Do not confuse startup CLI flags with request fields.
-- Native streaming uses choices[0].delta.content / reasoning_content and finish_reason, followed by [DONE]. If PR #8 merged, stream_options.include_usage requests a final usage-only chunk; timings.predicted_per_second is backend-provided. See upstream tools/server/server-task.cpp.
-- Ollama uses /api/chat, boolean think, message.content/thinking, done/done_reason. Final eval_count and eval_duration (ns) can yield generation rate when #8 is merged. External native requests are not forced to use managed-only options.
+- Native streaming uses choices[0].delta.content / reasoning_content and finish_reason, followed by [DONE]. PR #8 added stream_options.include_usage requests a final usage-only chunk; timings.predicted_per_second is backend-provided. See upstream tools/server/server-task.cpp.
+- Ollama uses /api/chat, boolean think, message.content/thinking, done/done_reason. Final eval_count and eval_duration (ns) can yield generation rate as implemented in #8. External native requests are not forced to use managed-only options.
 - System curl.exe is invoked without shell, proxy, or public endpoint for inference. Managed key and JSON travel through stdin, not command-line arguments. Preserve these properties.
 - Engine defaults: context based on available RAM; GPU layers 0. Config currently holds executable, selected optional model and Profile. Paths can contain spaces and Unicode. Portable root is the executable's directory.
 - Model identity and exact pinned SHA are in THIRD_PARTY.md and setup.rs. Do not duplicate or invent catalog hashes.
