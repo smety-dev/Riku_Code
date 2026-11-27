@@ -28,7 +28,7 @@ Interpretation: updating VC++ resolved the observed crash on that machine; acces
 
 - PR #6: https://github.com/smety-dev/Riku_Code/actions/runs/45994990895 — Windows CI successful, 32 tests passed per PR; one child fixture ignored at top level.
 - PR #7: https://github.com/smety-dev/Riku_Code/actions/runs/46004571532 — Windows CI successful; adaptive reasoning, completion and preflight changes. Physical regression pending.
-- PR #8: https://github.com/smety-dev/Riku_Code/actions/runs/46005317740 — Windows CI successful; backend metrics changes, PR open at snapshot. Physical regression pending.
+- PR #8: https://github.com/smety-dev/Riku_Code/actions/runs/46005317740 — Windows CI successful; backend metrics changes, PR merged at snapshot. Physical regression pending.
 - Do not report a precise new test count unless read from actual logs. Do not rerun old CI to rediscover these recorded results.
 
 ## Next owner test (after relevant PRs merge)
