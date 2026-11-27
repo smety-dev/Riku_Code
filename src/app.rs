@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, Turn, Update}, setup::{self, Download}};
+use crate::{engine::{self, Manager}, hardware::Hardware, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -27,6 +27,7 @@ struct Active {
     finish: Option<FinishReason>,
     first_output: Option<Duration>,
     first_answer: Option<Duration>,
+    metrics: TokenMetrics,
 }
 
 pub struct App {
@@ -197,7 +198,7 @@ impl App {
                 let started = Instant::now();
                 self.active = Some(Active { job: Job::start(request), prompt: input.into(),
                     started, answer: String::new(), reasoning: String::new(), cancelling: false,
-                    finish: None, first_output: None, first_answer: None });
+                    finish: None, first_output: None, first_answer: None, metrics: TokenMetrics::default() });
             }
         }
     }
@@ -318,6 +319,7 @@ impl App {
                         append_bounded(&mut active.reasoning, &s);
                     }
                     Ok(Update::Finish(reason)) => active.finish = Some(reason),
+                    Ok(Update::Metrics(metrics)) => active.metrics.merge(metrics),
                     Ok(update) => { terminal = Some(update); break; }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -345,6 +347,9 @@ impl App {
                     Ok(()) => (MessageKind::Info, "Response complete".into()),
                     Err(error) => (MessageKind::Warning, error),
                 };
+                // A cancelled or failed request may not have final backend counters.
+                // Never imply unavailable counters are zero or reuse a previous turn.
+                self.log(MessageKind::Info, active.metrics.summary());
                 self.log(kind, format!("{label} · total {:.1}s · first output {} · first answer {}",
                     active.started.elapsed().as_secs_f32(), timing(active.first_output), timing(active.first_answer)));
             }
@@ -493,6 +498,7 @@ mod tests {
             finish: None,
             first_output: None,
             first_answer: None,
+            metrics: TokenMetrics::default(),
         });
         app.tick();
         assert!(app.turns.is_empty());
@@ -501,6 +507,34 @@ mod tests {
         assert_eq!(last.kind, MessageKind::Warning);
         assert!(last.text.contains("length limit before a final answer"));
         assert!(last.text.contains("first answer unavailable"));
+    }
+
+    #[test]
+    fn completed_turn_displays_backend_metrics_and_preserves_history() {
+        let mut app = App::new();
+        app.active = Some(Active {
+            job: Job::from_updates([
+                Update::Text("Ahoj".into()),
+                Update::Finish(FinishReason::Stop),
+                Update::Metrics(TokenMetrics {
+                    input_tokens: Some(20), output_tokens: Some(4), generation_tps: Some(5.5),
+                }),
+                Update::Done,
+            ]),
+            prompt: "hello".into(),
+            started: Instant::now(),
+            answer: String::new(),
+            reasoning: String::new(),
+            cancelling: false,
+            finish: None,
+            first_output: None,
+            first_answer: None,
+            metrics: TokenMetrics::default(),
+        });
+        app.tick();
+        assert_eq!(app.turns.back().unwrap().assistant, "Ahoj");
+        assert!(app.history.iter().any(|m| m.text.contains("5.50 tok/s") && m.text.contains("generated 4 tokens")));
+        assert!(app.history.back().unwrap().text.contains("Response complete"));
     }
 
     #[test]
