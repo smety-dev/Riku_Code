@@ -142,7 +142,7 @@ fn decode(backend: Backend, line: &str) -> Result<Vec<Update>, String> {
     Ok(updates)
 }
 
-fn curl_path() -> std::path::PathBuf {
+pub(crate) fn curl_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         std::env::var_os("SystemRoot")

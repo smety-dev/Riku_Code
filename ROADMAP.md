@@ -10,11 +10,14 @@
 - [x] Streaming preview: Windows CI passed 15 tests and release build
 - [x] Initial managed native engine lifecycle, explicit local GGUF selection and RAM-based CPU profile
 - [ ] Verify updated CI and manually test both backends, managed startup/stop, cancellation and rendering on authorized hardware
-- [ ] Automatic runtime/model setup and GPU detection
+- [x] Engine manager Windows CI passed 24 tests and build
+- [x] Initial private CPU runtime packaging and explicit SHA-256-verified single-model download
+- [ ] Verify new CI package and perform real model startup/chat on authorized hardware
+- [ ] GPU detection and runtime variants; additional model recommendations
 
 ## Next stages
 
-1. Replace provisional HTTP transport if needed; harden native llama.cpp lifecycle (Windows Job Object, authenticated loopback, diagnostics), model/runtime downloads, measurable token and latency statistics. Preserve optional Ollama support.
+1. Replace provisional HTTP transport if needed; harden native llama.cpp lifecycle (Windows Job Object, authenticated loopback, diagnostics), broader model/runtime downloads, measurable token and latency statistics. Preserve optional Ollama support.
 2. Hardware and model manager: detect CPU, available RAM and GPU/VRAM where reliably available; recommend and benchmark models; manual overrides. Verify supported model licenses, checksums and engine binaries. No unapproved downloads.
 3. Project workspace and safe file tools: explicit root, read-only plan mode, reviewable diffs and approval mode. Block unintended writes outside the project, including symlink and junction escapes.
 4. Git and GitHub: branch/diff/commit flows, explicit confirmation for remote writes, credential handling through approved mechanisms.
