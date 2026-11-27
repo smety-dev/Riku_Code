@@ -1,6 +1,6 @@
 # Next authorized work package — portable settings and model selection
 
-Task ID: SETTINGS-01. Status: ready for owner-authorized execution once this handoff is on main. This file is a scoped assignment, not permission to run indefinitely. If instructed to continue, use AGENTS.md; start from the latest merged main. PR #8 metrics may already be merged; do not implement them again. If a dependent PR remains open, document the base and avoid overlapping changes.
+Task ID: SETTINGS-01. Status: ready for owner-authorized execution once this handoff is on main. This file is a scoped assignment, not permission to run indefinitely. If instructed to continue, use AGENTS.md; start from the latest merged main. PR #8 metrics are merged at the handoff snapshot; do not implement them again. If a dependent PR remains open, document the base and avoid overlapping changes.
 
 ## Outcome
 
