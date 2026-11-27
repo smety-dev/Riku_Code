@@ -1,0 +1,7 @@
+
+/target/
+/models/
+/engine/
+/.env
+*.gguf
+*.log
