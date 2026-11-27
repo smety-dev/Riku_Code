@@ -117,7 +117,7 @@ pub struct Connection {
 #[derive(PartialEq, Eq)]
 enum State { Stopped, Starting, Ready(Connection), Stopping, Failed }
 
-enum Event { Ready(Connection), End(Result<(), String>) }
+enum Event { Ready(Connection, Duration), End(Result<(), String>) }
 
 struct Task {
     cancel: Arc<AtomicBool>,
@@ -186,12 +186,12 @@ impl Manager {
     pub fn tick(&mut self) -> Option<Result<String, String>> {
         let task = self.task.as_ref()?;
         match task.rx.try_recv() {
-            Ok(Event::Ready(connection)) if self.state == State::Starting => {
+            Ok(Event::Ready(connection, elapsed)) if self.state == State::Starting => {
                 let port = connection.port;
                 self.state = State::Ready(connection);
-                Some(Ok(format!("Model loaded: authenticated local server ready on 127.0.0.1:{port}.")))
+                Some(Ok(format!("Model loaded in {:.1}s. Authenticated local server ready on 127.0.0.1:{port}.", elapsed.as_secs_f32())))
             }
-            Ok(Event::Ready(_)) | Err(TryRecvError::Empty) => None,
+            Ok(Event::Ready(..)) | Err(TryRecvError::Empty) => None,
             Ok(Event::End(result)) => {
                 self.task.take();
                 self.state = if result.is_ok() { State::Stopped } else { State::Failed };
@@ -218,6 +218,15 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     let (binary, model) = config.validate()?;
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
 
+    #[cfg(windows)]
+    let job = {
+        let job = EngineJob::new().map_err(|e| format!("Cannot create Windows engine job: {e}"))?;
+        if !runtime_preflight(&binary, cancel, &job)? {
+            return Ok(());
+        }
+        job
+    };
+
     // Reserve a free loopback port, then release it immediately before spawn.
     // A small bind race remains; this is not an authentication boundary.
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Cannot reserve local port: {e}"))?;
@@ -236,8 +245,7 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    #[cfg(windows)]
-    let job = EngineJob::new().map_err(|e| format!("Cannot create Windows engine job: {e}"))?;
+    if cancel.load(Ordering::Relaxed) { return Ok(()); }
     drop(reservation);
     let mut child = OwnedChild(command.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
     #[cfg(windows)]
@@ -267,7 +275,7 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
                     return Err(engine_exit_message(status, false));
                 }
                 ready = true;
-                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() })).is_err() { return Ok(()); }
+                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, started.elapsed())).is_err() { return Ok(()); }
             }
         }
         let wait = if ready {
@@ -293,9 +301,80 @@ fn engine_exit_message(status: ExitStatus, ready: bool) -> String {
 }
 
 #[cfg(windows)]
+const VC_REDIST: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
+
+#[cfg(windows)]
+fn runtime_preflight(binary: &Path, cancel: &AtomicBool, job: &EngineJob) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new(binary);
+    command.arg("--version")
+        .env_remove("LLAMA_API_KEY").env_remove("LLAMA_ARG_API_KEY_FILE")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .creation_flags(0x08000000);
+    if let Some(parent) = binary.parent() { command.current_dir(parent); }
+    let mut child = OwnedChild(command.spawn().map_err(|error| {
+        let hint = match error.raw_os_error() {
+            Some(126 | 127 | 1114) => format!(" Check runtime DLLs and the Microsoft Visual C++ x64 Redistributable: {VC_REDIST}"),
+            Some(193) => " Check that the executable and DLLs match the Windows architecture.".into(),
+            _ => String::new(),
+        };
+        format!("Cannot launch llama-server --version: {error}.{hint}")
+    })?);
+    let attached = job.attach(&child.0);
+    let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
+    if let Some(stderr) = child.0.stderr.take() {
+        let _reader = thread::Builder::new().name("riku-version-diagnostic".into()).spawn(move || {
+            let mut prefix = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut prefix);
+            let _ = diagnostic_tx.send(preflight_dll_hint(&prefix));
+        }).map_err(|e| format!("Cannot read runtime preflight diagnostics: {e}"))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if cancel.load(Ordering::Relaxed) { return Ok(false); }
+        if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check llama-server --version: {e}"))? {
+            let result = preflight_status(status);
+            if let Err(message) = &result
+                && let Ok(Some(dll)) = diagnostic_rx.recv_timeout(Duration::from_millis(50))
+            {
+                return Err(format!("{message} The runtime mentioned {dll}. See the Microsoft Visual C++ x64 Redistributable: {VC_REDIST}"));
+            }
+            return result;
+        }
+        if let Err(error) = &attached {
+            return Err(format!("Cannot attach llama-server --version to the Windows engine job: {error}"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("llama-server --version timed out before loading a model. Check the selected runtime.".into());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(windows)]
+fn preflight_dll_hint(stderr: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    // Only a known DLL name can leave this classifier. Never display raw stderr.
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+        .into_iter().find(|name| text.contains(*name))
+}
+
+#[cfg(windows)]
+fn preflight_status(status: ExitStatus) -> Result<bool, String> {
+    if status.success() {
+        Ok(true)
+    } else {
+        Err(format!("Runtime preflight failed before loading a model. {}", engine_exit_message(status, false)))
+    }
+}
+
+#[cfg(windows)]
 fn windows_exit_hint(code: i32) -> Option<&'static str> {
     match code as u32 {
-        0xC000_0135 => Some("Windows could not find a required DLL. Check that the complete runtime is present."),
+        0xC000_0005 => Some("Windows reported an access violation. An incompatible Visual C++ runtime is one possible cause. Check Windows Event Viewer and the Microsoft Visual C++ x64 Redistributable: https://aka.ms/vc14/vc_redist.x64.exe"),
+        0xC000_0135 => Some("Windows could not find a required DLL. Check the complete runtime and the Microsoft Visual C++ x64 Redistributable: https://aka.ms/vc14/vc_redist.x64.exe"),
         0xC000_007B => Some("Windows could not load the executable or a DLL. Check that the runtime files match the Windows architecture."),
         0xC000_0139 => Some("Windows could not find a DLL entry point. Check that all runtime files come from the same release."),
         0xC000_001D => Some("The runtime hit an illegal CPU instruction. Check the build's CPU instruction-set requirements."),
@@ -404,6 +483,14 @@ mod tests {
     #[test]
     fn engine_exit_diagnostics_report_phase_and_windows_loader_errors() {
         use std::os::windows::process::ExitStatusExt;
+
+        let access_violation = preflight_status(ExitStatus::from_raw(0xC000_0005)).unwrap_err();
+        assert!(access_violation.contains("before loading a model"));
+        assert!(access_violation.contains("one possible cause"));
+        assert!(access_violation.contains(VC_REDIST));
+        assert_eq!(preflight_status(ExitStatus::from_raw(0)), Ok(true));
+        assert_eq!(preflight_dll_hint(b"MSVCP140.dll failed; secret-key-123"), Some("msvcp140.dll"));
+        assert_eq!(preflight_dll_hint(b"secret-key-123"), None);
 
         let missing_dll = engine_exit_message(ExitStatus::from_raw(0xC000_0135), false);
         assert!(missing_dll.contains("before becoming ready"));

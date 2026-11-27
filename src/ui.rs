@@ -7,12 +7,11 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 use crate::{
-    app::{App, MessageKind, Mood},
+    app::{App, MessageKind},
     mascot::{self, BACKGROUND, ORANGE},
 };
 
 const MUTED: Color = Color::Rgb(148, 158, 174);
-const GREEN: Color = Color::Rgb(118, 214, 162);
 const BORDER: Color = Color::Rgb(48, 54, 64);
 const TEXT: Color = Color::Rgb(226, 232, 240);
 
@@ -54,24 +53,31 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     let header = Block::default().borders(Borders::ALL).border_style(accent(BORDER));
     let inner = header.inner(sections[0]);
     frame.render_widget(header, sections[0]);
-    let mood = app.mood();
     let info = if inner.width >= 45 && inner.height >= 6 {
         let cols = Layout::horizontal([Constraint::Length(16), Constraint::Min(0)]).split(inner);
-        frame.render_widget(Paragraph::new(mascot::render_fox(mood)), cols[0]); cols[1]
+        frame.render_widget(Paragraph::new(mascot::render_fox(app.mood())), cols[0]); cols[1]
     } else { inner };
 
-    let status = if app.busy() { app.activity() } else if mood == Mood::Sleeping { "☾ Resting".into() } else { "● Ready (UI)".into() };
+    let status = if app.busy() { app.activity() } else { app.engine_status() };
     let mut title = vec![
         Line::from(Span::styled("Riku Code", accent(ORANGE).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled(concat!("v", env!("CARGO_PKG_VERSION"), " · Developer Preview"), accent(MUTED))),
+        Line::from(Span::styled(
+            if info.height >= 5 {
+                concat!("v", env!("CARGO_PKG_VERSION"), " · Developer Preview").into()
+            } else {
+                app.engine_status()
+            },
+            accent(MUTED),
+        )),
     ];
     if info.height >= 5 {
         title.extend([
-            Line::from(Span::styled(status, accent(if app.busy() { ORANGE } else { GREEN }))),
-            Line::from(Span::styled(format!("{} · {}", app.backend.name(), app.model), accent(MUTED))),
-            Line::from(Span::styled(app.engine_status(), accent(MUTED))),
-            Line::from("What are we building today?"),
+            Line::from(Span::styled(status, accent(if app.busy() { ORANGE } else { MUTED }))),
+            Line::from(Span::styled(format!("{} · {} · Reasoning: {}", app.backend.name(), app.model, app.reasoning_status()), accent(MUTED))),
         ]);
+        if app.busy() {
+            title.push(Line::from(Span::styled(app.engine_status(), accent(MUTED))));
+        }
     }
     frame.render_widget(Paragraph::new(title), info);
 

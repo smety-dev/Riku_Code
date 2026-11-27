@@ -9,3 +9,5 @@
   - Expected file SHA-256: 217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14
 
 The download URL tracks main but the SHA-256 is fixed: changed upstream bytes are rejected. Only this one text-only model is in the initial catalog. Compatibility, runtime security, and redistribution obligations (including all transitive Rust and runtime components) require review before public beta. This is not a complete public-release license audit.
+
+The preview does not add Microsoft Visual C++ Redistributable files. Individual DLL and installer redistribution is subject to the [Microsoft redistribution conditions](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files), including applicable licenses and redistributable-file lists. App-local deployment remains subject to those conditions and needs compatibility testing for the pinned build before packaging.

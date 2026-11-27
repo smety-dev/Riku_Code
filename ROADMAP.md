@@ -13,7 +13,8 @@
 - [x] Engine manager Windows CI passed 24 tests and build
 - [x] Initial private CPU runtime packaging and explicit SHA-256-verified single-model download
 - [x] Windows CI built and uploaded the private CPU package
-- [ ] Perform real model startup/chat and verify cancellation on authorized Windows hardware
+- [x] Owner verified managed model startup and offline CPU inference on Windows 11 with Qwen3.5-4B Q4_K_M
+- [ ] Retest adaptive reasoning, completion, cancellation and forced engine cleanup on physical Windows hardware
 - [ ] GPU detection and runtime variants; additional model recommendations
 
 ## Next stages

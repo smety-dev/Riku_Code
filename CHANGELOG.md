@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add per-request Auto, Fast and Deep reasoning controls for managed llama.cpp. Hide retained reasoning by default with a transcript visibility command.
+- Report length limits, empty final answers and cancellation separately from successful responses. Show local startup and first-output, first-answer and total response timings.
+- Run a bounded Windows runtime preflight before loading a model and report an access-violation hint. Explain model-download timeouts and verified retries.
+
 - Require a fresh per-launch API key for managed llama.cpp and verify authentication before enabling chat.
 - Attach managed llama.cpp to a kill-on-close Windows Job Object for process cleanup.
 

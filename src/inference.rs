@@ -31,6 +31,51 @@ impl Backend {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningMode {
+    #[default]
+    Auto,
+    Fast,
+    Deep,
+}
+
+impl ReasoningMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fast => "Fast",
+            Self::Deep => "Deep",
+        }
+    }
+
+    fn native_budget(self, prompt: &str) -> u16 {
+        match self {
+            Self::Fast => 0,
+            Self::Deep => 256,
+            Self::Auto => {
+                let prompt = prompt.to_lowercase();
+                if ["architecture", "architektur", "deadlock", "root cause", "příčin", "trade-off",
+                    "race condition", "souběh", "debug", "diagnostik"]
+                    .iter().any(|term| prompt.contains(term))
+                {
+                    256
+                } else if ["simple", "jednoduch", "basic", "základní", "trivial"]
+                    .iter().any(|term| prompt.contains(term))
+                {
+                    0
+                } else if ["implement", "refactor", "refaktor", "algorithm", "algoritm", "unit test", "regresní test",
+                    "write a script", "python script", "skript", "napiš program", "write a function", "napiš funkci"]
+                    .iter().any(|term| prompt.contains(term))
+                {
+                    64
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Turn {
     pub user: String,
@@ -41,7 +86,7 @@ pub struct Request {
     pub backend: Backend,
     pub managed: Option<Connection>,
     pub model: String,
-    pub think: bool,
+    pub reasoning: ReasoningMode,
     pub history: Vec<Turn>,
     pub prompt: String,
 }
@@ -49,16 +94,43 @@ pub struct Request {
 impl Request {
     fn body(&self) -> Value {
         let mut messages = vec![json!({"role":"system","content":
-            "You are Riku, a local coding and game modding assistant. Be concise, accurate and honest. Reply in the user's language. You cannot read files, execute commands or modify repositories in this preview."})];
+            "You are Riku, a local coding and game modding assistant. Answer directly in clear, natural language matching the user. Keep simple answers short. Be accurate and honest. You cannot read files, run commands or edit repositories in this preview."})];
         for turn in &self.history {
             messages.push(json!({"role":"user","content":turn.user}));
             messages.push(json!({"role":"assistant","content":turn.assistant}));
         }
         messages.push(json!({"role":"user","content":self.prompt}));
         match self.backend {
-            Backend::Native => json!({"model":self.model,"messages":messages,"stream":true,"max_tokens":1024}),
-            Backend::Ollama => json!({"model":self.model,"messages":messages,"stream":true,"think":self.think,
+            Backend::Native => {
+                let mut body = json!({"model":self.model,"messages":messages,"stream":true,"max_tokens":1024});
+                if self.managed.is_some() {
+                    let budget = self.reasoning.native_budget(&self.prompt);
+                    body["chat_template_kwargs"] = json!({"enable_thinking": budget > 0});
+                    if budget > 0 {
+                        body["reasoning_budget_tokens"] = json!(budget);
+                    }
+                }
+                body
+            }
+            Backend::Ollama => json!({"model":self.model,"messages":messages,"stream":true,"think":self.reasoning == ReasoningMode::Deep,
                 "options":{"num_predict":1024}}),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Other,
+}
+
+impl FinishReason {
+    fn parse(reason: &str) -> Self {
+        match reason {
+            "stop" => Self::Stop,
+            "length" => Self::Length,
+            _ => Self::Other,
         }
     }
 }
@@ -67,6 +139,7 @@ impl Request {
 pub enum Update {
     Text(String),
     Reasoning(String),
+    Finish(FinishReason),
     Done,
     Cancelled,
     Error(String),
@@ -89,6 +162,15 @@ impl Job {
         });
         Self { cancel, rx, worker: Some(worker) }
     }
+    #[cfg(test)]
+    pub fn from_updates(updates: impl IntoIterator<Item = Update>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        for update in updates {
+            tx.send(update).unwrap();
+        }
+        Self { cancel: Arc::new(AtomicBool::new(false)), rx, worker: None }
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -112,8 +194,12 @@ fn decode(backend: Backend, line: &str) -> Result<Vec<Update>, String> {
     if line.is_empty() { return Ok(vec![]); }
     let data = match backend {
         Backend::Native => {
-            let Some(data) = line.strip_prefix("data:") else { return Ok(vec![]); };
-            let data = data.trim();
+            let data = match line.strip_prefix("data:") {
+                Some(data) => data.trim(),
+                // An HTTP error body may be JSON instead of an SSE event.
+                None if line.starts_with('{') => line,
+                None => return Ok(vec![]),
+            };
             if data == "[DONE]" { return Ok(vec![Update::Done]); }
             data
         }
@@ -121,7 +207,23 @@ fn decode(backend: Backend, line: &str) -> Result<Vec<Update>, String> {
     };
     let value: Value = serde_json::from_str(data).map_err(|_| "Invalid JSON in local stream".to_string())?;
     if let Some(error) = value.get("error") {
-        return Err(clean(error.as_str().or_else(|| error["message"].as_str()).unwrap_or("Local server reported an error")).chars().take(240).collect());
+        let message = error.as_str().or_else(|| error["message"].as_str()).unwrap_or("").to_ascii_lowercase();
+        let hint = if error["type"] == "exceed_context_size_error"
+            || error["type"] == "context_length_exceeded"
+            || message.contains("context length") || message.contains("context window")
+        {
+            "Local server reported a context limit. Use /clear to drop chat history, shorten the prompt, or increase context if memory allows."
+        } else if message.contains("enable_thinking") || message.contains("reasoning_budget")
+            || message.contains("chat_template_kwargs") || message.contains("does not support thinking")
+        {
+            "The local server or model rejected reasoning controls. Use a compatible build or try a different model."
+        } else if error["code"] == 401 {
+            "The local server rejected authentication. Restart the managed engine or check the external server settings."
+        } else {
+            "The local server rejected the request. Check the selected model and server settings."
+        };
+        // Error payloads can contain prompts or credentials. Report only a fixed hint.
+        return Err(hint.into());
     }
     let part = match backend {
         Backend::Native => &value["choices"][0]["delta"],
@@ -138,8 +240,19 @@ fn decode(backend: Backend, line: &str) -> Result<Vec<Update>, String> {
     if let Some(text) = part["content"].as_str().filter(|s| !s.is_empty()) {
         updates.push(Update::Text(clean(text)));
     }
-    if backend == Backend::Ollama && value["done"] == true {
-        updates.push(Update::Done);
+    match backend {
+        Backend::Native => {
+            if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                updates.push(Update::Finish(FinishReason::parse(reason)));
+            }
+        }
+        Backend::Ollama if value["done"] == true => {
+            if let Some(reason) = value["done_reason"].as_str() {
+                updates.push(Update::Finish(FinishReason::parse(reason)));
+            }
+            updates.push(Update::Done);
+        }
+        Backend::Ollama => {}
     }
     Ok(updates)
 }
@@ -169,7 +282,7 @@ fn stream(request: Request, cancel: &AtomicBool, tx: &Sender<Update>) -> Update 
     let port = managed.map_or(8080, |connection| connection.port);
     let mut command = Command::new(curl_path());
     command.args(["--disable", "--noproxy", "*", "--proto", "=http",
-        "--connect-timeout", "5", "--max-time", "900", "--fail", "--silent",
+        "--connect-timeout", "5", "--max-time", "900", "--fail-with-body", "--silent",
         "--no-buffer", "--header", "Content-Type: application/json"]);
     if managed.is_some() {
         command.args(["--config", "-"]);
@@ -256,6 +369,57 @@ mod tests {
     }
 
     #[test]
+    fn native_reasoning_uses_pinned_request_fields_only_for_managed_server() {
+        let mut req = Request {
+            backend: Backend::Native,
+            managed: Some(Connection { port: 8080, api_key: "test".into() }),
+            model: "local".into(),
+            reasoning: ReasoningMode::Auto,
+            history: vec![],
+            prompt: "ahoj riku jak se mas".into(),
+        };
+        assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
+        req.prompt = "Napiš jednoduchý Python skript, který sečte dvě čísla.".into();
+        assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
+        req.prompt = "Implement a sorting algorithm".into();
+        assert_eq!(req.body()["reasoning_budget_tokens"], 64);
+        req.prompt = "Find the root cause of this deadlock".into();
+        assert_eq!(req.body()["reasoning_budget_tokens"], 256);
+        req.reasoning = ReasoningMode::Fast;
+        assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(req.body().get("reasoning_budget_tokens").is_none());
+        req.reasoning = ReasoningMode::Deep;
+        assert_eq!(req.body()["reasoning_budget_tokens"], 256);
+        req.managed = None;
+        assert!(req.body().get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn parses_reasoning_only_length_termination() {
+        assert_eq!(
+            decode(Backend::Native, r#"data: {"choices":[{"delta":{"reasoning_content":"working"}}]}"#).unwrap(),
+            vec![Update::Reasoning("working".into())]
+        );
+        assert_eq!(
+            decode(Backend::Native, r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#).unwrap(),
+            vec![Update::Finish(FinishReason::Length)]
+        );
+        assert_eq!(
+            decode(Backend::Native, r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#).unwrap(),
+            vec![Update::Finish(FinishReason::Stop)]
+        );
+    }
+
+    #[test]
+    fn error_hints_do_not_echo_server_payload() {
+        let error = decode(Backend::Native, r#"{"error":{"message":"secret-key-123","type":"exceed_context_size_error"}}"#).unwrap_err();
+        assert!(error.contains("context limit"));
+        assert!(!error.contains("secret-key-123"));
+        let error = decode(Backend::Native, r#"{"error":{"message":"invalid enable_thinking"}}"#).unwrap_err();
+        assert!(error.contains("rejected reasoning controls"));
+    }
+
+    #[test]
     fn native_stream_and_completion() {
         assert_eq!(decode(Backend::Native, r#"data: {"choices":[{"delta":{"content":"Ahoj"}}]}"#).unwrap(), vec![Update::Text("Ahoj".into())]);
         assert_eq!(decode(Backend::Native, "data: [DONE]").unwrap(), vec![Update::Done]);
@@ -276,7 +440,7 @@ mod tests {
 
     #[test]
     fn request_is_json_and_native_does_not_set_ollama_options() {
-        let mut req = Request { backend: Backend::Ollama, managed: None, model: "qwen3.5:4b".into(), think: false,
+        let mut req = Request { backend: Backend::Ollama, managed: None, model: "qwen3.5:4b".into(), reasoning: ReasoningMode::Auto,
             history: vec![Turn { user:"previous".into(), assistant:"answer".into() }], prompt:"\"Ahoj\"\n".into() };
         let body = req.body();
         assert_eq!(body["think"], false);
