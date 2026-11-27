@@ -33,7 +33,7 @@ Interpretation: updating VC++ resolved the observed crash on that machine; acces
 
 ## Next owner test (after relevant PRs merge)
 
-Use latest successful main portable artifact. Preserve the already verified model; copy it to the new package models directory or explicitly select it, and do not redownload unnecessarily. Use authorized personal hardware.
+Use the portable artifact from the Windows Portable Preview workflow dispatched on the appropriate main revision. Preserve the already verified model; copy it to the new package models directory or explicitly select it, and do not redownload unnecessarily. Use authorized personal hardware.
 
 1. Start Riku, select model, context 1024, GPU 0; start engine. Record startup time and error if any.
 2. /clear, /think auto; send exactly the prior greeting. Record final answer, total time, first answer time, backend token metrics if available.

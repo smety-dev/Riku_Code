@@ -1,6 +1,6 @@
 # Next authorized work package — portable settings and model selection
 
-Task ID: SETTINGS-01. Status: ready for owner-authorized execution once this handoff is on main. This file is a scoped assignment, not permission to run indefinitely. If instructed to continue, use AGENTS.md; start from the latest merged main. PR #8 metrics are merged at the handoff snapshot; do not implement them again. If a dependent PR remains open, document the base and avoid overlapping changes.
+Task ID: SETTINGS-01. Status: implementation proposed for review on the task branch. This file is a scoped assignment, not permission to run indefinitely. If instructed to continue, use AGENTS.md; start from the latest merged main. PR #8 metrics are merged at the handoff snapshot; do not implement them again. If a dependent PR remains open, document the base and avoid overlapping changes.
 
 ## Outcome
 
@@ -56,3 +56,5 @@ Actual GPU runtime packaging, hardware acceleration, broad model catalog changes
 One development branch and one PR, local validation as available, focused review. Update user docs, current state and this task's status (proposed/blocked), and suggest next work package: hardware inventory (CPU/GPU/VRAM) and safe runtime selection foundation, pending owner approval.
 
 Immediately after creating the PR, return concise Czech summary and link. Do not wait for or poll GitHub Actions, do not merge, do not add AI signatures. ChatGPT reviews independently. See AGENTS.md for permanent rules.
+
+Proposed successor after review and owner approval: hardware inventory (CPU, GPU and VRAM) and a safe runtime-selection foundation. Physical validation of the current preview remains open.

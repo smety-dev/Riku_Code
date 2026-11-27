@@ -45,12 +45,12 @@ impl Config {
     }
 
     pub fn set_context(&mut self, value: &str) -> Result<(), String> {
-        self.profile.context = value.parse::<u32>().ok().filter(|n| (1024..=32768).contains(n))
+        self.profile.context = value.parse::<u32>().ok().filter(|&n| valid_context(n))
             .ok_or("Context must be 1024–32768.")?;
         Ok(())
     }
     pub fn set_layers(&mut self, value: &str) -> Result<(), String> {
-        self.profile.gpu_layers = value.parse::<u32>().ok().filter(|n| *n <= 999)
+        self.profile.gpu_layers = value.parse::<u32>().ok().filter(|&n| valid_layers(n))
             .ok_or("GPU layers must be 0–999; 0 is CPU.")?;
         Ok(())
     }
@@ -61,12 +61,16 @@ impl Config {
         if !binary.is_file() || !binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(expected)) {
             return Err(format!("Choose a trusted {expected} executable."));
         }
-        let model = self.model.as_ref().ok_or("Select a local model using /engine gguf PATH.")?;
+        let model = self.model.as_ref().ok_or("Select a model with /setup use, /setup use PATH, or /engine gguf PATH.")?;
         let model = fs::canonicalize(model).map_err(|e| format!("Model unavailable: {e}"))?;
         validate_gguf(&model)?;
         Ok((binary, model))
     }
 }
+
+pub(crate) fn valid_context(value: u32) -> bool { (1024..=32768).contains(&value) }
+
+pub(crate) fn valid_layers(value: u32) -> bool { value <= 999 }
 
 fn validate_gguf(path: &Path) -> Result<(), String> {
     if !path.is_file() || !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
@@ -88,7 +92,7 @@ pub fn discover_models() -> String {
     let root = package_root().join("models");
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(_) => return format!("No readable model folder at {}. Use /engine gguf PATH.", root.display()),
+        Err(_) => return format!("No readable model folder at {}. Use /setup use PATH for a catalog file in a previous package, or /engine gguf PATH for a trusted model.", root.display()),
     };
     let mut models = Vec::new();
     for entry in entries.take(500).flatten() {
@@ -99,7 +103,7 @@ pub fn discover_models() -> String {
         if models.len() >= 50 { break; }
     }
     models.sort();
-    format!("{}: {}. Select with /engine gguf PATH.",
+    format!("{}: {}. Use /setup use for the catalog file or /engine gguf PATH for a trusted model.",
         root.display(), if models.is_empty() { "no GGUF files".into() } else { models.join(", ") })
 }
 

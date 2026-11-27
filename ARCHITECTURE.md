@@ -13,8 +13,9 @@ Use this map to navigate directly to the relevant source. It describes the basel
 | src/engine_job.rs | Windows job ownership and kill-on-close cleanup; child-fixture regression test. |
 | src/hardware.rs | Hardware::detect, RAM via GlobalMemoryStatusEx, logical CPUs, Profile and conservative CPU recommendation; no GPU inventory. |
 | src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 added TokenMetrics and usage parsing. |
-| src/setup.rs | Fixed GGUF catalog entry, Download::start, install, verify, temporary directories, disk-space check, atomic non-overwriting hard-link publication. |
-| .github/workflows/ | Windows CI and portable CPU artifact packaging; inspect exact current workflow only for packaging/CI tasks. |
+| src/setup.rs | Fixed GGUF catalog, shared local verification and download workers, size and SHA-256 checks, temporary directories and non-overwriting hard-link publication. |
+| src/settings.rs | Versioned portable preferences, bounded validation, relative and absolute model paths, same-directory file replacement. |
+| .github/workflows/ | Windows CI always reports `test-build` and skips Cargo for Markdown-only changes. Windows Portable Preview builds release and packages artifacts on manual dispatch. |
 | README.md / THIRD_PARTY.md | User instructions, compatibility, pinned runtime/model and license/hash provenance. |
 
 ## Data flow
@@ -37,7 +38,7 @@ Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary fil
 
 ## Suggested change locations
 
-- Persistent preferences: new focused settings module, App startup and explicit commands; validate using Config/ReasoningMode; no persistent key or history.
+- Portable preferences: App loads settings on startup and saves only through explicit commands. A restored catalog path is verified on explicit engine start before the runtime is spawned.
 - Model discovery/selection: engine discovery and setup verification helpers; do not bypass catalog verification just because a file name matches.
 - Hardware inventory: hardware.rs or a small platform module, explicit unknown values and no claim that detection equals acceleration.
 - Metrics: inference decoding + App active response state; distinguish backend counts from UI wall-clock metrics.
