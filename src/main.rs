@@ -9,6 +9,7 @@ mod windows_hardware;
 mod inference;
 mod mascot;
 mod runtime;
+mod runtime_install;
 mod settings;
 mod setup;
 mod ui;

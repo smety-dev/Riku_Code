@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{engine::{self, Manager}, hardware::{self, Hardware}, inference::{Backend, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, runtime::{self, Runtime}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
+use crate::{catalog::{self, ModelSpec}, engine::{self, Manager}, hardware::{self, Hardware}, inference::{Backend, BenchmarkMode, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, runtime::{self, Runtime}, runtime_install::{self, Install}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -28,14 +28,21 @@ struct Active {
     first_output: Option<Duration>,
     first_answer: Option<Duration>,
     metrics: TokenMetrics,
+    benchmark: Option<BenchmarkRun>,
 }
 
-#[derive(Default, PartialEq, Eq)]
+struct BenchmarkRun {
+    mode: BenchmarkMode,
+    model_load: Option<Duration>,
+    runtime: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ModelSelection {
     #[default]
     Manual,
-    CatalogVerified,
-    CatalogPending,
+    CatalogVerified(&'static ModelSpec),
+    CatalogPending(&'static ModelSpec),
 }
 
 pub struct App {
@@ -48,12 +55,14 @@ pub struct App {
     show_reasoning: bool,
     active: Option<Active>,
     download: Option<Download>,
+    runtime_install: Option<Install>,
     engine: Manager,
     settings_root: Option<PathBuf>,
     inventory_result: Option<Receiver<String>>,
     model_selection: ModelSelection,
     start_after_verify: bool,
     managed_native: bool,
+    managed_request_sent: bool,
     turns: VecDeque<Turn>,
     last_activity: Instant,
     pub scroll: u16,
@@ -69,9 +78,9 @@ impl App {
         let mut app = Self {
             input: String::new(), history: VecDeque::new(), should_quit: false,
             backend: Backend::Native, model: Backend::Native.default_model().into(), reasoning_mode: ReasoningMode::Auto, show_reasoning: false,
-            active: None, download: None, engine: Manager::new(), settings_root,
+            active: None, download: None, runtime_install: None, engine: Manager::new(), settings_root,
             model_selection: ModelSelection::Manual, start_after_verify: false, inventory_result: None,
-            managed_native: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
+            managed_native: false, managed_request_sent: false, turns: VecDeque::new(), last_activity: Instant::now(), scroll: 0,
         };
         app.log(MessageKind::Info, "/setup for native setup; /settings for portable preferences; /backend ollama to use Ollama.");
         if let Some(root) = &app.settings_root {
@@ -96,8 +105,8 @@ impl App {
             match model.resolve(root) {
                 Ok(path) => {
                     self.engine.config.model = Some(path);
-                    if model.catalog {
-                        self.model_selection = ModelSelection::CatalogPending;
+                    if let Some(spec) = model.catalog_id.as_deref().and_then(catalog::find) {
+                        self.model_selection = ModelSelection::CatalogPending(spec);
                         self.log(MessageKind::Info, "Saved catalog model found. /engine start will verify its SHA-256 before starting.");
                     } else {
                         self.log(MessageKind::Info, "Saved model path restored. /engine start checks its GGUF header.");
@@ -122,9 +131,9 @@ impl App {
             self.model_selection = ModelSelection::Manual;
             return Ok("Portable settings reset. Model files were kept.".into());
         }
-        let catalog = self.model_selection != ModelSelection::Manual;
+        let catalog_id = self.selected_catalog().map(|model| model.id);
         let model = self.engine.config.model.as_deref()
-            .map(|path| SavedModel::from_selection(root, path, catalog)).transpose()
+            .map(|path| SavedModel::from_selection(root, path, catalog_id)).transpose()
             .map_err(|e| format!("Cannot save selected model path: {e}"))?;
         let preferences = Preferences {
             context: Some(self.engine.config.profile.context),
@@ -142,7 +151,7 @@ impl App {
         if self.busy() || self.engine.starting() { mood_at(Duration::from_millis(self.last_activity.elapsed().as_millis() as u64 % 4000)) }
         else { mood_at(self.last_activity.elapsed()) }
     }
-    pub fn busy(&self) -> bool { self.active.is_some() || self.download.is_some() }
+    pub fn busy(&self) -> bool { self.active.is_some() || self.download.is_some() || self.runtime_install.is_some() }
     pub fn engine_status(&self) -> String {
         if self.backend == Backend::Native && self.managed_native { self.engine.status() }
         else { format!("External {} · not checked", self.backend.name()) }
@@ -155,6 +164,7 @@ impl App {
         }
     }
     pub fn activity(&self) -> String {
+        if self.runtime_install.is_some() { return "Installing verified runtime package · Esc cancels".into(); }
         if let Some(download) = &self.download { return download.status(); }
         match &self.active {
             Some(a) => {
@@ -168,8 +178,8 @@ impl App {
     pub fn live_messages(&self) -> Vec<(MessageKind, &str)> {
         let mut lines: Vec<_> = self.history.iter().filter(|m| self.show_reasoning || m.kind != MessageKind::Reasoning).map(|m| (m.kind, m.text.as_str())).collect();
         if let Some(a) = &self.active {
-            if self.show_reasoning && !a.reasoning.is_empty() { lines.push((MessageKind::Reasoning, &a.reasoning)); }
-            if !a.answer.is_empty() { lines.push((MessageKind::Assistant, &a.answer)); }
+            if a.benchmark.is_none() && self.show_reasoning && !a.reasoning.is_empty() { lines.push((MessageKind::Reasoning, &a.reasoning)); }
+            if a.benchmark.is_none() && !a.answer.is_empty() { lines.push((MessageKind::Assistant, &a.answer)); }
         }
         lines
     }
@@ -192,6 +202,8 @@ impl App {
             if let Some(a) = &mut self.active {
                 a.cancelling = true;
                 a.job.cancel();
+            } else if let Some(install) = &self.runtime_install {
+                install.cancel();
             } else if let Some(download) = &self.download {
                 download.cancel();
             } else if self.engine.starting() {
@@ -217,17 +229,19 @@ impl App {
         self.log(MessageKind::User, input);
         match input {
             "/help" => self.log(MessageKind::Info,
-                "/setup - first-time setup | /engine - native setup | /hardware | /runtime | /models | /settings | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
+                "/setup - first-time setup | /engine - native setup | /hardware | /runtime | /models | /settings | /backend native|ollama | /model NAME | /think auto|fast|deep | /reasoning show|hide | /benchmark cold|warm | /status | /clear | /quit | PgUp/PgDn scroll | Esc cancel/exit"),
             "/status" => self.log(MessageKind::Info, format!("{} · {} · Reasoning: {}. {}",
                 self.backend.name(), self.model, self.reasoning_status(), self.engine_status())),
             "/hardware" => self.scan_hardware(),
             "/runtime" => {
                 let active = self.engine.active_runtime().unwrap_or("no managed engine ready");
                 self.log(MessageKind::Info, format!(
-                    "Selected: {} · active: {active}\n{}\n/runtime cpu | /runtime cuda [PATH] | /runtime vulkan [PATH] | /runtime hip [PATH]",
+                    "Selected: {} · active: {active}\n{}\n/runtime auto | /runtime cpu | /runtime cuda [PATH] | /runtime vulkan [PATH] | /runtime hip [PATH]",
                     self.engine.config.runtime.label(), runtime::inventory(&engine::package_root()),
                 ));
             }
+            "/runtime packages" => self.log(MessageKind::Info, format!("{}\nTo approve download and installation: /runtime install vulkan", runtime_install::summary())),
+            _ if input.starts_with("/runtime install ") => self.install_runtime(&input["/runtime install ".len()..]),
             _ if input.starts_with("/runtime ") => self.select_runtime(&input[9..]),
             "/settings" => {
                 let location = self.settings_root.as_ref().map_or_else(
@@ -250,34 +264,28 @@ impl App {
                     Err(message) => self.log(MessageKind::Warning, message),
                 }
             }
-            "/setup" => {
-                let engine = if self.engine.config.binary.is_file() { "Engine executable found (not yet verified)." } else { "Engine missing. Use the private portable CPU package or /engine exe PATH." };
-                self.log(MessageKind::Info, format!("{engine}\n{}\n{}\nAfter verification, use /engine start. /setup download requires about 4 GB free disk and internet.", setup::description(), Hardware::detect().summary(crate::catalog::DEFAULT.estimated_bytes)));
-            }
-            "/setup download" => {
-                if self.engine.running() {
-                    self.log(MessageKind::Warning, "Stop the managed engine first.");
-                    return;
-                }
-                let root = self.settings_root.clone().unwrap_or_else(engine::package_root);
-                match Download::start(root.join("models")) {
-                    Ok(download) => { self.download = Some(download); self.log(MessageKind::Info, "Model download requested. Esc cancels. Existing files are not overwritten."); }
-                    Err(error) => self.log(MessageKind::Warning, error),
-                }
+            "/setup" => self.setup_guide(),
+            _ if input == "/setup download" || input.starts_with("/setup download ") => {
+                let id = input.strip_prefix("/setup download ").unwrap_or(catalog::DEFAULT.id);
+                self.setup_download(id);
             }
             _ if input == "/setup use" || input.starts_with("/setup use ") => {
-                let path = if input == "/setup use" {
-                    self.settings_root.clone().unwrap_or_else(engine::package_root).join("models").join(setup::FILE_NAME)
-                } else {
-                    engine::input_path(&input["/setup use ".len()..])
-                };
-                if let Err(error) = self.verify_model(path, false) {
-                    self.log(MessageKind::Warning, error);
-                }
+                self.setup_use(input.strip_prefix("/setup use ").unwrap_or(""), false);
             }
-            "/models" => self.log(MessageKind::Info, engine::discover_models()),
+            _ if input.starts_with("/models select ") => self.setup_use(&input["/models select ".len()..], true),
+            "/models" => {
+                let folder = self.models_folder();
+                let recommended = catalog::recommend(Hardware::detect().available_ram);
+                self.log(MessageKind::Info, format!(
+                    "{}\n\n{}\nMemory-based suggestion: {}. Quality has not been compared.\n/models select ID [PATH] | /setup download ID\n{}",
+                    catalog::summary(), catalog::installed(&folder), recommended.id, engine::discover_models(),
+                ));
+            }
             "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine threads N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
             _ if input.starts_with("/engine ") => self.engine_command(&input[8..]),
+            "/benchmark cold" => self.benchmark(BenchmarkMode::Cold),
+            "/benchmark warm" => self.benchmark(BenchmarkMode::Warm),
+            "/benchmark" => self.log(MessageKind::Info, "Use /benchmark cold after a fresh managed start, or /benchmark warm for a cache-enabled repeat."),
             "/clear" => { self.history.clear(); self.turns.clear(); }
             "/quit" => self.should_quit = true,
             "/backend native" => self.set_backend(Backend::Native),
@@ -314,13 +322,47 @@ impl App {
                     Some(connection)
                 } else { None };
                 let request = Request { backend: self.backend, managed, model: self.model.clone(), reasoning: self.reasoning_mode,
-                    history: self.turns.iter().cloned().collect(), prompt: input.into() };
+                    history: self.turns.iter().cloned().collect(), prompt: input.into(), benchmark: None };
+                self.managed_request_sent |= request.managed.is_some();
                 let started = Instant::now();
                 self.active = Some(Active { job: Job::start(request), prompt: input.into(),
                     started, answer: String::new(), reasoning: String::new(), cancelling: false,
-                    finish: None, first_output: None, first_answer: None, metrics: TokenMetrics::default() });
+                    finish: None, first_output: None, first_answer: None, metrics: TokenMetrics::default(), benchmark: None });
             }
         }
+    }
+
+    fn benchmark(&mut self, mode: BenchmarkMode) {
+        let Some(connection) = self.engine.connection() else {
+            self.log(MessageKind::Warning, "Start the managed engine before benchmarking.");
+            return;
+        };
+        if mode == BenchmarkMode::Cold && self.managed_request_sent {
+            self.log(MessageKind::Warning, "Cold benchmark needs a fresh managed engine. Stop and start it, then benchmark before chatting.");
+            return;
+        }
+        let benchmark = BenchmarkRun {
+            mode,
+            model_load: self.engine.model_loading(),
+            runtime: self.engine.active_runtime().unwrap_or("runtime unverified").into(),
+        };
+        let started = Instant::now();
+        let job = Job::start(Request::benchmark(connection, mode));
+        self.managed_request_sent = true;
+        self.active = Some(Active {
+            job,
+            prompt: String::new(),
+            started,
+            answer: String::new(),
+            reasoning: String::new(),
+            cancelling: false,
+            finish: None,
+            first_output: None,
+            first_answer: None,
+            metrics: TokenMetrics::default(),
+            benchmark: Some(benchmark),
+        });
+        self.log(MessageKind::Info, format!("Benchmark: {}. Esc cancels.", mode.label()));
     }
 
     fn scan_hardware(&mut self) {
@@ -345,6 +387,7 @@ impl App {
     fn apply_cpu_profile(&mut self, model_bytes: Option<u64>) {
         let hardware = Hardware::detect();
         self.engine.config.profile = hardware.recommend(model_bytes.unwrap_or(crate::catalog::DEFAULT.estimated_bytes));
+        self.engine.config.automatic_layers = false;
         self.engine.config.threads = hardware.recommended_threads() as u32;
     }
 
@@ -355,20 +398,21 @@ impl App {
         }
         let (kind, path) = input.split_once(' ').unwrap_or((input, ""));
         let Some(runtime) = Runtime::from_command(kind) else {
-            self.log(MessageKind::Warning, "Choose /runtime cpu, cuda, vulkan or hip.");
+            self.log(MessageKind::Warning, "Choose /runtime auto, cpu, cuda, vulkan or hip.");
             return;
         };
         let path = engine::input_path(path);
-        if runtime == Runtime::Cpu && !path.as_os_str().is_empty() {
-            self.log(MessageKind::Warning, "/runtime cpu selects the bundled CPU runtime. Use /engine exe PATH for a trusted custom binary.");
+        if matches!(runtime, Runtime::Cpu | Runtime::Auto) && !path.as_os_str().is_empty() {
+            self.log(MessageKind::Warning, "CPU and Auto use package runtime folders. Use /engine exe PATH for a trusted custom binary.");
             return;
         }
         self.engine.config.runtime = runtime;
+        self.engine.config.automatic_layers = runtime == Runtime::Auto;
         self.engine.config.binary = if path.as_os_str().is_empty() {
             runtime.bundled_path(&engine::package_root())
         } else { path };
         self.log(MessageKind::Info, format!(
-            "{} selected for the session. Accelerated launches require a nonzero /engine gpu value and a verified device.",
+            "{} selected for the session. A verified device is required. Auto estimates layers; /engine gpu N overrides them.",
             runtime.label(),
         ));
     }
@@ -392,10 +436,99 @@ impl App {
         self.log(MessageKind::Info, format!("{} selected. Model: {}. Start the local server before sending a prompt.", backend.name(), self.model));
     }
 
-    fn verify_model(&mut self, path: PathBuf, start_after: bool) -> Result<(), String> {
+    fn selected_catalog(&self) -> Option<&'static ModelSpec> {
+        match self.model_selection {
+            ModelSelection::CatalogPending(model) | ModelSelection::CatalogVerified(model) => Some(model),
+            ModelSelection::Manual => None,
+        }
+    }
+
+    fn models_folder(&self) -> PathBuf {
+        self.settings_root.clone().unwrap_or_else(engine::package_root).join("models")
+    }
+
+    fn setup_guide(&mut self) {
+        let hardware = Hardware::detect();
+        let model = catalog::recommend(hardware.available_ram);
+        let suggestion = if self.models_folder().join(model.file_name).is_file() {
+            format!("Verify the existing suggested model: /models select {}", model.id)
+        } else {
+            format!("Suggested model: {} ({:.2} GB). Approve with /setup download {} or reuse a copy with /models select {} PATH.",
+                model.id, model.estimated_bytes as f64 / 1_000_000_000.0, model.id, model.id)
+        };
+        self.log(MessageKind::Info, format!(
+            "1. /hardware scans this computer. CPU is ready to use with the portable package. To try acceleration, review /runtime packages, approve /runtime install vulkan and select /runtime auto.\n2. {suggestion}\n3. /engine start loads the verified model; /setup download ID remains available if no copy exists. /settings save remembers the selection.\n4. Optional: /benchmark cold after a fresh engine start, or /benchmark warm for a repeat."
+        ));
+    }
+
+    fn install_runtime(&mut self, id: &str) {
+        if self.engine.running() {
+            self.log(MessageKind::Warning, "Stop the managed engine before installing a runtime.");
+            return;
+        }
+        let Some(root) = self.settings_root.clone() else {
+            self.log(MessageKind::Warning, "Cannot locate the executable folder.");
+            return;
+        };
+        match Install::start(root, id) {
+            Ok(job) => {
+                self.runtime_install = Some(job);
+                self.log(MessageKind::Info, "Runtime download approved. Verification and extraction follow. Esc cancels.");
+            }
+            Err(error) => self.log(MessageKind::Warning, error),
+        }
+    }
+
+    fn setup_download(&mut self, id: &str) {
+        if self.engine.running() {
+            self.log(MessageKind::Warning, "Stop the managed engine first.");
+            return;
+        }
+        let Some(model) = catalog::find(id) else {
+            self.log(MessageKind::Warning, "Unknown model ID. Use /models.");
+            return;
+        };
+        if self.selected_catalog() == Some(model)
+            && let Some(path) = self.engine.config.model.clone().filter(|path| path.is_file())
+        {
+            if let Err(error) = self.verify_model(path, model, false) { self.log(MessageKind::Warning, error); }
+            return;
+        }
+        match Download::start(self.models_folder(), model) {
+            Ok(download) => {
+                self.download = Some(download);
+                self.log(MessageKind::Info, format!("Download requested for {}. An existing catalog file will be verified in place. Esc cancels.", model.id));
+            }
+            Err(error) => self.log(MessageKind::Warning, error),
+        }
+    }
+
+    fn setup_use(&mut self, args: &str, require_id: bool) {
+        let (first, rest) = args.split_once(' ').unwrap_or((args, ""));
+        let (model, path) = match catalog::find(first) {
+            Some(model) => (model, rest),
+            None if !require_id => (catalog::DEFAULT, args),
+            None => {
+                self.log(MessageKind::Warning, "Choose a catalog ID from /models.");
+                return;
+            }
+        };
+        let path = if !path.is_empty() {
+            engine::input_path(path)
+        } else if self.selected_catalog() == Some(model)
+            && let Some(saved) = self.engine.config.model.clone().filter(|path| path.is_file())
+        {
+            saved
+        } else {
+            self.models_folder().join(model.file_name)
+        };
+        if let Err(error) = self.verify_model(path, model, false) { self.log(MessageKind::Warning, error); }
+    }
+
+    fn verify_model(&mut self, path: PathBuf, model: &'static ModelSpec, start_after: bool) -> Result<(), String> {
         if self.engine.running() { return Err("Stop the managed engine before verifying a model.".into()); }
         if path.as_os_str().is_empty() { return Err("Choose a catalog model path.".into()); }
-        self.download = Some(Download::use_existing(path)?);
+        self.download = Some(Download::use_existing(path, model)?);
         self.start_after_verify = start_after;
         self.log(MessageKind::Info, "Verifying the existing catalog model offline. Esc cancels.");
         Ok(())
@@ -403,6 +536,7 @@ impl App {
 
     fn start_engine(&mut self) -> Result<String, String> {
         self.engine.start()?;
+        self.managed_request_sent = false;
         self.backend = Backend::Native;
         self.managed_native = true;
         self.model = "local".into();
@@ -420,14 +554,14 @@ impl App {
             self.log(MessageKind::Warning, "Stop the managed engine before changing settings.");
             return;
         }
+        if command == "start" && let ModelSelection::CatalogPending(model) = self.model_selection {
+            let result = self.engine.config.model.clone()
+                .ok_or_else(|| "Saved catalog model unavailable.".into())
+                .and_then(|path| self.verify_model(path, model, true));
+            if let Err(error) = result { self.log(MessageKind::Warning, error); }
+            return;
+        }
         let result = match command {
-            "start" if self.model_selection == ModelSelection::CatalogPending => {
-                let result = self.engine.config.model.clone()
-                    .ok_or_else(|| "Saved catalog model unavailable.".into())
-                    .and_then(|path| self.verify_model(path, true));
-                if let Err(error) = result { self.log(MessageKind::Warning, error); }
-                return;
-            }
             "start" => self.start_engine(),
             "auto" => {
                 let size = hardware::model_size(self.engine.config.model.as_deref());
@@ -441,6 +575,7 @@ impl App {
                 else {
                     self.engine.config.binary = path;
                     self.engine.config.runtime = Runtime::Custom;
+                    self.engine.config.automatic_layers = false;
                     Ok("Executable selected. Only start trusted binaries.".into())
                 }
             }
@@ -474,6 +609,7 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.poll_runtime_install();
         let inventory = self.inventory_result.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(report) => Some((MessageKind::Info, report)),
             Err(TryRecvError::Disconnected) => Some((MessageKind::Warning, "Hardware scan stopped unexpectedly.".into())),
@@ -484,20 +620,20 @@ impl App {
             self.log(kind, report);
         }
         let downloaded = self.download.as_ref().and_then(|download| match download.rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Disconnected) => Some(Err("Model download worker ended unexpectedly.".into())),
+            Ok(result) => Some((download.model(), result)),
+            Err(TryRecvError::Disconnected) => Some((download.model(), Err("Model download worker ended unexpectedly.".into()))),
             Err(TryRecvError::Empty) => None,
         });
-        if let Some(result) = downloaded {
+        if let Some((model, result)) = downloaded {
             let cancelled = self.download.take().is_some_and(|job| job.cancelled());
             let start_after = std::mem::take(&mut self.start_after_verify);
             match result {
                 Ok(_) if cancelled => self.log(MessageKind::Warning, "Model setup cancelled."),
                 Ok(path) => {
                     self.engine.config.model = Some(path);
-                    self.model_selection = ModelSelection::CatalogVerified;
+                    self.model_selection = ModelSelection::CatalogVerified(model);
                     if self.backend == Backend::Native { self.managed_native = true; }
-                    self.log(MessageKind::Info, "Catalog model SHA-256 verified and selected.");
+                    self.log(MessageKind::Info, format!("Catalog model {} SHA-256 verified and selected.", model.id));
                     if start_after {
                         match self.start_engine() {
                             Ok(message) => self.log(MessageKind::Info, message),
@@ -562,9 +698,11 @@ impl App {
             if let Some(active) = self.active.take() {
                 let result = completion(update, active.finish, &active.answer, active.cancelling);
                 let completed = result.is_ok();
-                if !active.reasoning.is_empty() { self.log(MessageKind::Reasoning, active.reasoning.clone()); }
-                if !active.answer.is_empty() { self.log(MessageKind::Assistant, active.answer.clone()); }
-                if completed && !active.answer.is_empty() {
+                if active.benchmark.is_none() {
+                    if !active.reasoning.is_empty() { self.log(MessageKind::Reasoning, active.reasoning.clone()); }
+                    if !active.answer.is_empty() { self.log(MessageKind::Assistant, active.answer.clone()); }
+                }
+                if active.benchmark.is_none() && completed && !active.answer.is_empty() {
                     self.turns.push_back(Turn { user: active.prompt.clone(), assistant: active.answer.clone() });
                     while self.turns.len() > 4 || self.turns.iter().map(|t| t.user.len()+t.assistant.len()).sum::<usize>() > 12_000 {
                         self.turns.pop_front();
@@ -573,7 +711,12 @@ impl App {
                 let timing = |time: Option<Duration>| {
                     time.map_or_else(|| "unavailable".into(), |time| format!("{:.1}s", time.as_secs_f32()))
                 };
+                if let Some(benchmark) = &active.benchmark {
+                    self.log(MessageKind::Info, format!("Benchmark {} · model load {} · {}",
+                        benchmark.mode.label(), timing(benchmark.model_load), benchmark.runtime));
+                }
                 let (kind, label) = match result {
+                    Ok(()) if active.benchmark.is_some() => (MessageKind::Info, "Benchmark complete".into()),
                     Ok(()) => (MessageKind::Info, "Response complete".into()),
                     Err(error) => (MessageKind::Warning, error),
                 };
@@ -584,6 +727,21 @@ impl App {
                     active.started.elapsed().as_secs_f32(), timing(active.first_output), timing(active.first_answer)));
             }
             self.last_activity = Instant::now();
+        }
+    }
+
+    fn poll_runtime_install(&mut self) {
+        let result = self.runtime_install.as_ref().and_then(|install| match install.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("Runtime installer stopped unexpectedly.".into())),
+            Err(TryRecvError::Empty) => None,
+        });
+        if let Some(result) = result {
+            self.runtime_install.take();
+            match result {
+                Ok(()) => self.log(MessageKind::Info, "Verified Vulkan installed. Use /runtime auto for a memory-based plan, or /runtime vulkan with an explicit GPU-layer preference."),
+                Err(error) => self.log(MessageKind::Warning, error),
+            }
         }
     }
 
@@ -735,10 +893,10 @@ mod tests {
     #[test]
     fn restored_catalog_is_verified_only_after_explicit_start() {
         let root = settings::TestRoot::new();
-        let model = root.0.join(setup::FILE_NAME);
+        let model = root.0.join(catalog::DEFAULT.file_name);
         std::fs::write(&model, b"GGUF wrong hash").unwrap();
         let preferences = Preferences {
-            model: Some(SavedModel::from_selection(&root.0, &model, true).unwrap()),
+            model: Some(SavedModel::from_selection(&root.0, &model, Some(catalog::DEFAULT.id)).unwrap()),
             ..Preferences::default()
         };
         settings::save(&root.0, &preferences, false).unwrap();
@@ -801,7 +959,7 @@ mod tests {
             finish: None,
             first_output: None,
             first_answer: None,
-            metrics: TokenMetrics::default(),
+            metrics: TokenMetrics::default(), benchmark: None,
         });
         app.tick();
         assert!(app.turns.is_empty());
@@ -810,6 +968,36 @@ mod tests {
         assert_eq!(last.kind, MessageKind::Warning);
         assert!(last.text.contains("length limit before a final answer"));
         assert!(last.text.contains("first answer unavailable"));
+    }
+
+    #[test]
+    fn benchmark_results_and_cancellation_stay_out_of_chat() {
+        let mut app = App::at_root(None);
+        app.turns.push_back(Turn { user: "existing".into(), assistant: "context".into() });
+        for cancel in [false, true] {
+            app.active = Some(Active {
+                job: Job::from_updates([Update::Text("fixture-benchmark-text".into()), Update::Done]),
+                prompt: "fixture-benchmark-prompt".into(),
+                started: Instant::now(),
+                answer: String::new(),
+                reasoning: String::new(),
+                cancelling: false,
+                finish: None,
+                first_output: None,
+                first_answer: None,
+                metrics: TokenMetrics::default(),
+                benchmark: Some(BenchmarkRun { mode: BenchmarkMode::Cold, model_load: Some(Duration::from_secs(2)), runtime: "CPU".into() }),
+            });
+            if cancel {
+                app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+            app.tick();
+            assert_eq!(app.turns.len(), 1);
+            assert_eq!(app.turns[0].user, "existing");
+            assert!(!app.history.iter().any(|message| message.text.contains("fixture-benchmark-text")));
+            let last = &app.history.back().unwrap().text;
+            assert!(last.contains(if cancel { "cancelled" } else { "Benchmark complete" }));
+        }
     }
 
     #[test]
@@ -832,7 +1020,7 @@ mod tests {
             finish: None,
             first_output: None,
             first_answer: None,
-            metrics: TokenMetrics::default(),
+            metrics: TokenMetrics::default(), benchmark: None,
         });
         app.tick();
         assert_eq!(app.turns.back().unwrap().assistant, "Ahoj");

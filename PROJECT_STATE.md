@@ -38,7 +38,7 @@ The owner starts each work session. Codex implements; ChatGPT coordinates and re
 ## Known limitations / avoid duplicate work
 
 - Current CPU runtime b10897 has already been pinned and tested on one machine after updating Visual C++ Redistributable. Do not swap it arbitrarily.
-- No GPU runtime, GPU detection, model-fit estimate, general model catalog, filesystem agent, autonomous command execution, or public release.
+- Hardware inventory and local runtime selection are on main. Acceleration and new model behavior require physical checks before broader distribution. Workspace access, autonomous command execution and public releases remain out of scope.
 - Portable preferences and offline catalog selection are on main. Download and selection still use the pinned Qwen catalog entry.
 - Startup checks validate an owned runtime; readiness is not continuous health monitoring.
 - Local Cargo was unavailable in the previous Codex/ChatGPT sessions. Check availability once; use CI for independent validation and do not wait after opening PR.
@@ -46,6 +46,7 @@ The owner starts each work session. Codex implements; ChatGPT coordinates and re
 
 ## Latest proposed change
 
-- HARDWARE-01: native Windows inventory, model-aware CPU guidance, explicitly selected local accelerated runtimes, validated device detection and CPU fallback, typed catalog, prompt/cache metrics, terminal code and restored engine status.
-- Tests: native ABI smoke fixture on Windows verified topology and DXGI/D3D12 UMA calls. Rust checks and regression tests were unavailable locally because Cargo is missing. Application GPU inference remains unverified.
-- Next: independent review and the CPU/fallback and driver-specific manual checks in NEXT_TASK.md.
+- Base: main `37a6bba` contains HARDWARE-01 via PR #11.
+- GPU-01 / MODEL-02: pinned opt-in Vulkan, automatic device and layer recommendations, one guarded CPU startup retry, multi-model catalog and migration, isolated local benchmarks and guided setup.
+- Local validation: nine Windows PowerShell ZIP fixtures passed. SHA-256 and size checked against official release and LFS metadata. Rust and GPU validation remain open.
+- Next: independent review and physical checks in NEXT_TASK.md, then proposed WORKSPACE-01 following owner approval.

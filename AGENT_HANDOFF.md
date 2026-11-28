@@ -27,16 +27,16 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 
 ## Implementation handoff — developer
 
-- Task: HARDWARE-01 and adaptive performance, owner assignment superseding the earlier SETTINGS-01 review entry.
+- Task: GPU-01 & MODEL-02, owner-authorized after HARDWARE-01 merged.
 - Revision: 1
 - Status: READY_FOR_REVIEW
-- Base / branch: `b9801fa479bd268eb3542906d41ae537e5e014a8` / `feature/windows-hardware-runtime`. Review the PR head.
-- Implemented: background Windows inventory with native topology/registry/DXGI/D3D12, model-aware CPU profile, trusted local CUDA/Vulkan/HIP candidate selection and validation, CPU fallback, structured pinned catalog, prompt/cache telemetry from the local backend, concise language prompt, restored managed status and fenced-code styling.
-- Decisions: DXGI shared memory is a limit and excluded from dedicated capacity guidance; UMA is a memory topology. An executable and detected adapter alone do not verify acceleration. Launch requires a matching device, a nonzero manual layer preference and runtime-side layer diagnostics for an explicit offload claim. Existing settings schema and CPU package remain compatible; runtime path and CPU thread overrides are session-only. No runtime downloads or new model artifacts added.
-- Tests run / results: Windows native API smoke fixture exercised the exact COM method slots and topology records, returning 4C/8T, Radeon Vega 8, D3D12 available and UMA. Windows registry identity read succeeded. Cargo unavailable locally.
-- Tests not run / blockers: Rust compilation and regression tests, new app behavior on physical hardware, and accelerated inference. CI was left for independent review.
-- Manual owner checks: see NEXT_TASK.md. Compare platform inventory, explicit CPU fallback and reported actual offload on a compatible driver with an existing verified model.
-- Limitations: model size and headroom are estimates; DXGI capacity does not identify free VRAM. No automatic layer tuning, no automatic retry after model load begins, and persisted catalog selection still refers to the sole pinned model. Other Markdown remains plain text.
+- Base / branch: main `37a6bba507b64e90d252722257fe8312dc3a7c30` / `feature/vulkan-model-manager`. Review the PR head.
+- Implemented: explicit Vulkan download from the b10897 release, pinned archive size and SHA-256, bounded Windows ZIP extraction and atomic no-replace publication. No driver installation. Automatic runtime selection uses verified devices and conservative discrete/UMA memory bounds, with a manual layer override. Retry CPU once after a failed accelerated startup before readiness and confirmed process cleanup.
+- Models: stable catalog ID, offline verification by ID, persistence and legacy migration, RAM-based recommendations and reuse of the selected file. Two additional exact GGUF artifacts are supported. Evidence and upstream licenses are in THIRD_PARTY.md.
+- Benchmark and setup: fixed settings and prompt, separate cache modes, no chat retention, local timing and backend metrics; guided setup preserves explicit approval.
+- Tests run / results: nine Windows PowerShell 5.1 ZIP fixtures passed, including Windows verbatim paths and rejection cases. Verified public release and LFS metadata. Cargo is unavailable; Rust tests, release archive installation and physical GPU/model runs remain unverified. CI left for independent review.
+- Limitations: CUDA and HIP installer packages are deferred; explicit local binaries are still supported. Auto may stay on CPU when GPU identity or available memory cannot be verified. No controlled model quality or throughput claims. Cold benchmark does not evict the operating-system file cache.
+- Manual acceptance: see NEXT_TASK.md. Recommend WORKSPACE-01 once acceptance is complete and owner-approved.
 
 ## Status vocabulary
 

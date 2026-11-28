@@ -82,6 +82,23 @@ pub struct Turn {
     pub assistant: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchmarkMode {
+    Cold,
+    Warm,
+}
+
+impl BenchmarkMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cold => "cold · fresh engine, prompt cache disabled",
+            Self::Warm => "warm · cache enabled; check reported hits",
+        }
+    }
+}
+
+const BENCHMARK_PROMPT: &str = "Write exactly six numbered lines, each with one short sentence about a different everyday use of a computer. End after line six.";
+
 pub struct Request {
     pub backend: Backend,
     pub managed: Option<Connection>,
@@ -89,15 +106,30 @@ pub struct Request {
     pub reasoning: ReasoningMode,
     pub history: Vec<Turn>,
     pub prompt: String,
+    pub benchmark: Option<BenchmarkMode>,
 }
 
 impl Request {
+    pub fn benchmark(connection: Connection, mode: BenchmarkMode) -> Self {
+        Self {
+            backend: Backend::Native,
+            managed: Some(connection),
+            model: "local".into(),
+            reasoning: ReasoningMode::Fast,
+            history: Vec::new(),
+            prompt: BENCHMARK_PROMPT.into(),
+            benchmark: Some(mode),
+        }
+    }
+
     fn body(&self) -> Value {
         let mut messages = vec![json!({"role":"system","content":
             "You are Riku. Reply naturally in the user's language. Treat Czech slang like cus and ču as greetings, even without diacritics. Keep greetings and simple answers short. Discuss code when asked. Be honest: you cannot read files, run commands or edit repositories in this preview."})];
-        for turn in &self.history {
-            messages.push(json!({"role":"user","content":turn.user}));
-            messages.push(json!({"role":"assistant","content":turn.assistant}));
+        if self.benchmark.is_none() {
+            for turn in &self.history {
+                messages.push(json!({"role":"user","content":turn.user}));
+                messages.push(json!({"role":"assistant","content":turn.assistant}));
+            }
         }
         messages.push(json!({"role":"user","content":self.prompt}));
         match self.backend {
@@ -111,6 +143,12 @@ impl Request {
                     if budget > 0 {
                         body["reasoning_budget_tokens"] = json!(budget);
                     }
+                }
+                if let Some(mode) = self.benchmark {
+                    body["cache_prompt"] = json!(mode == BenchmarkMode::Warm);
+                    body["max_tokens"] = json!(128);
+                    body["temperature"] = json!(0);
+                    body["seed"] = json!(42);
                 }
                 body
             }
@@ -450,6 +488,23 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_preserves_history_privacy_and_fixes_sampling() {
+        let connection = Connection { port: 8080, api_key: "test".into() };
+        let mut cold = Request::benchmark(connection.clone(), BenchmarkMode::Cold);
+        cold.history.push(Turn { user: "private".into(), assistant: "answer".into() });
+        let mut cold = cold.body();
+        let mut warm = Request::benchmark(connection, BenchmarkMode::Warm).body();
+        assert_eq!(cold["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(cold["cache_prompt"], false);
+        assert_eq!(warm["cache_prompt"], true);
+        assert_eq!(cold["max_tokens"], 128);
+        assert_eq!(cold["temperature"], 0);
+        cold.as_object_mut().unwrap().remove("cache_prompt");
+        warm.as_object_mut().unwrap().remove("cache_prompt");
+        assert_eq!(cold, warm);
+    }
+
+    #[test]
     fn native_reasoning_uses_pinned_request_fields_only_for_managed_server() {
         let mut req = Request {
             backend: Backend::Native,
@@ -458,6 +513,7 @@ mod tests {
             reasoning: ReasoningMode::Auto,
             history: vec![],
             prompt: "ahoj riku jak se mas".into(),
+            benchmark: None,
         };
         assert_eq!(req.body()["stream_options"]["include_usage"], true);
         assert_eq!(req.body()["chat_template_kwargs"]["enable_thinking"], false);
@@ -575,7 +631,7 @@ mod tests {
     #[test]
     fn request_is_json_and_native_does_not_set_ollama_options() {
         let mut req = Request { backend: Backend::Ollama, managed: None, model: "qwen3.5:4b".into(), reasoning: ReasoningMode::Auto,
-            history: vec![Turn { user:"previous".into(), assistant:"answer".into() }], prompt:"\"Ahoj\"\n".into() };
+            history: vec![Turn { user:"previous".into(), assistant:"answer".into() }], prompt:"\"Ahoj\"\n".into(), benchmark: None };
         let body = req.body();
         assert_eq!(body["think"], false);
         assert_eq!(body["messages"][3]["content"], "\"Ahoj\"\n");

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub enum Runtime {
     #[default]
     Cpu,
+    Auto,
     Cuda,
     Vulkan,
     Hip,
@@ -17,6 +18,7 @@ impl Runtime {
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
+            Self::Auto => "Auto",
             Self::Cuda => "CUDA",
             Self::Vulkan => "Vulkan",
             Self::Hip => "HIP/ROCm",
@@ -27,6 +29,7 @@ impl Runtime {
     pub fn from_command(value: &str) -> Option<Self> {
         match value {
             "cpu" => Some(Self::Cpu),
+            "auto" => Some(Self::Auto),
             "cuda" => Some(Self::Cuda),
             "vulkan" => Some(Self::Vulkan),
             "hip" | "rocm" => Some(Self::Hip),
@@ -36,7 +39,7 @@ impl Runtime {
 
     pub fn bundled_path(self, root: &Path) -> PathBuf {
         let folder = match self {
-            Self::Cpu | Self::Custom => "engine",
+            Self::Cpu | Self::Auto | Self::Custom => "engine",
             Self::Cuda => "engine-cuda",
             Self::Vulkan => "engine-vulkan",
             Self::Hip => "engine-hip",
@@ -45,7 +48,7 @@ impl Runtime {
     }
 
     pub fn should_probe(self, layers: u32) -> bool {
-        self != Self::Cpu && layers > 0
+        !matches!(self, Self::Cpu | Self::Auto) && layers > 0
     }
 }
 
@@ -60,6 +63,7 @@ pub fn inventory(root: &Path) -> String {
 pub struct Device {
     pub family: Runtime,
     pub id: String,
+    pub description: String,
     pub free_mib: Option<u64>,
 }
 
@@ -80,9 +84,37 @@ pub fn select_device(runtime: Runtime, output: &str) -> Option<Device> {
             let free_mib = description.rsplit_once(", ")
                 .and_then(|(_, free)| free.strip_suffix(" MiB free)"))
                 .and_then(|free| free.parse().ok());
-            Some(Device { family, id: name.into(), free_mib })
+            let description = description.trim().rsplit_once(" (")
+                .map_or(description.trim(), |(model, _)| model);
+            Some(Device { family, id: name.into(), description: description.into(), free_mib })
         })
         .max_by_key(|device| device.free_mib)
+}
+
+pub fn recommended_layers(device: &Device, adapters: &[crate::hardware::Adapter], ram: Option<u64>, model_bytes: u64) -> u32 {
+    const GIB: u64 = 1 << 30;
+    let normalized = |text: &str| text.chars().filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase()).collect::<String>();
+    let device_name = normalized(&device.description);
+    if device_name.len() < 8 { return 0; }
+    let mut matches = adapters.iter().filter(|adapter| {
+        let model = normalized(&adapter.model);
+        model.len() >= 8 && (model == device_name || device_name.starts_with(&model))
+    });
+    let Some(adapter) = matches.next() else { return 0; };
+    if matches.next().is_some() { return 0; }
+    let Some(free) = device.free_mib.filter(|&mib| mib > 0).map(|mib| mib.saturating_mul(1 << 20)) else { return 0; };
+    match adapter.unified_memory {
+        Some(true) if ram.is_some_and(|ram| ram >= model_bytes.saturating_add(3 * GIB))
+            && free >= 2 * GIB => 2,
+        Some(false) => {
+            let available = free.min(adapter.dedicated.unwrap_or(0));
+            if available >= model_bytes.saturating_add(2 * GIB) { 8 }
+            else if available >= (model_bytes / 2).saturating_add(2 * GIB) { 4 }
+            else { 0 }
+        }
+        _ => 0,
+    }
 }
 
 pub fn reported_gpu_layers(line: &str) -> Option<u32> {
@@ -120,10 +152,25 @@ mod tests {
     }
 
     #[test]
+    fn automatic_layers_require_a_unique_adapter_and_separate_uma_from_vram() {
+        use crate::hardware::Adapter;
+        let device = Device { family: Runtime::Vulkan, id: "Vulkan0".into(), description: "AMD Radeon Vega 8".into(), free_mib: Some(8192) };
+        let mut adapters = vec![Adapter { model: device.description.clone(), shared: Some(8 << 30), unified_memory: Some(true), ..Adapter::default() }];
+        assert_eq!(recommended_layers(&device, &adapters, Some(3 << 30), 2 << 30), 0);
+        assert_eq!(recommended_layers(&device, &adapters, Some(6 << 30), 2 << 30), 2);
+        adapters[0].unified_memory = Some(false);
+        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 0);
+        adapters[0].dedicated = Some(8 << 30);
+        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 8);
+        adapters.push(Adapter { model: device.description.clone(), ..Adapter::default() });
+        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 0);
+    }
+
+    #[test]
     fn readiness_does_not_claim_unobserved_offload() {
         assert_eq!(reported_gpu_layers("load_tensors: offloaded 13/33 layers to GPU"), Some(13));
         assert_eq!(reported_gpu_layers("load_tensors: offloaded 40/33 layers to GPU"), None);
-        let device = Device { family: Runtime::Vulkan, id: "Vulkan0".into(), free_mib: None };
+        let device = Device { family: Runtime::Vulkan, id: "Vulkan0".into(), description: "GPU".into(), free_mib: None };
         assert!(active_label(Some(&device), None).contains("unverified"));
         assert!(active_label(Some(&device), Some(13)).contains("13 offloaded layers"));
         assert!(active_label(None, None).starts_with("CPU"));

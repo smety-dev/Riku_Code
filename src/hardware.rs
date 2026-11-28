@@ -98,6 +98,13 @@ impl Hardware {
     }
 }
 
+pub fn detected_adapters() -> Vec<Adapter> {
+    #[cfg(windows)]
+    { crate::windows_hardware::adapters().unwrap_or_default() }
+    #[cfg(not(windows))]
+    { Vec::new() }
+}
+
 pub fn inventory(model_bytes: u64) -> String {
     let cpu = Hardware::detect();
     #[cfg(windows)]

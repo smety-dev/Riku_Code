@@ -26,6 +26,7 @@ pub struct Config {
     pub model: Option<PathBuf>,
     pub profile: Profile,
     pub runtime: Runtime,
+    pub automatic_layers: bool,
     pub threads: u32,
 }
 
@@ -37,6 +38,7 @@ impl Config {
             model: None,
             profile: hardware.recommend(catalog::DEFAULT.estimated_bytes),
             runtime: Runtime::Cpu,
+            automatic_layers: false,
             threads: hardware.recommended_threads() as u32,
         }
     }
@@ -56,6 +58,7 @@ impl Config {
     pub fn set_layers(&mut self, value: &str) -> Result<(), String> {
         self.profile.gpu_layers = value.parse::<u32>().ok().filter(|&n| valid_layers(n))
             .ok_or("GPU layers must be 0–999; 0 is CPU.")?;
+        self.automatic_layers = false;
         Ok(())
     }
 
@@ -149,11 +152,12 @@ pub struct Manager {
     task: Option<Task>,
     started: Option<Instant>,
     active_runtime: Option<String>,
+    model_loading: Option<Duration>,
 }
 
 impl Manager {
     pub fn new() -> Self {
-        Self { config: Config::new(), state: State::Stopped, task: None, started: None, active_runtime: None }
+        Self { config: Config::new(), state: State::Stopped, task: None, started: None, active_runtime: None, model_loading: None }
     }
 
     pub fn running(&self) -> bool { self.task.is_some() }
@@ -163,6 +167,7 @@ impl Manager {
     }
 
     pub fn active_runtime(&self) -> Option<&str> { self.active_runtime.as_deref() }
+    pub fn model_loading(&self) -> Option<Duration> { self.model_loading }
 
     pub fn status(&self) -> String {
         match &self.state {
@@ -196,6 +201,7 @@ impl Manager {
             task.cancel.store(true, Ordering::Relaxed);
             self.state = State::Stopping;
             self.active_runtime = None;
+            self.model_loading = None;
             true
         } else { false }
     }
@@ -207,6 +213,7 @@ impl Manager {
                 let port = connection.port;
                 self.state = State::Ready(connection);
                 self.active_runtime = Some(runtime.clone());
+                self.model_loading = Some(elapsed);
                 Some(Ok(format!("Model loaded in {:.1}s. Authenticated local server ready on 127.0.0.1:{port}. {runtime}.", elapsed.as_secs_f32())))
             }
             Ok(Event::Ready(..)) | Err(TryRecvError::Empty) => None,
@@ -214,12 +221,14 @@ impl Manager {
             Ok(Event::End(result)) => {
                 self.task.take();
                 self.active_runtime = None;
+                self.model_loading = None;
                 self.state = if result.is_ok() { State::Stopped } else { State::Failed };
                 Some(result.map(|_| "Managed engine stopped.".into()))
             }
             Err(TryRecvError::Disconnected) => {
                 self.task.take();
                 self.active_runtime = None;
+                self.model_loading = None;
                 self.state = State::Failed;
                 Some(Err("Engine worker ended unexpectedly.".into()))
             }
@@ -241,27 +250,71 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     let cpu_path = Runtime::Cpu.bundled_path(&package_root());
     let choice = prepare_runtime(&config, &cpu_path, cancel);
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
-    let (binary, device, fallback) = choice?;
-    if let Some(reason) = &fallback {
-        let _ = tx.send(Event::Diagnostic(format!("{reason} Using bundled CPU for this launch. Saved GPU layers are unchanged.")));
+    let plan = choice?;
+    let mut attempt = AttemptState { ready: false, reaped: true };
+    let result = run_attempt(&config, &model, &plan, cancel, tx, &mut attempt);
+    match result {
+        Err(error) if may_retry_cpu(plan.device.is_some(), &attempt, cancel) => {
+            // run_attempt has returned: its owned child was killed/reaped and
+            // its Windows Job Object handle closed before a second process starts.
+            let fallback = cpu_fallback(&cpu_path, format!("Accelerated startup failed: {error}"))?;
+            if cancel.load(Ordering::Relaxed) { return Ok(()); }
+            run_attempt(&config, &model, &fallback, cancel, tx, &mut attempt)
+        }
+        other => other,
     }
-    if let Some(device) = &device {
-        let model_bytes = fs::metadata(&model).map_err(|e| format!("Cannot read model size: {e}"))?.len();
+}
+
+struct AttemptState {
+    ready: bool,
+    reaped: bool,
+}
+
+struct AttemptChild<'a>(Child, &'a mut bool);
+
+impl Drop for AttemptChild<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        *self.1 = self.0.wait().is_ok();
+    }
+}
+
+fn may_retry_cpu(accelerated: bool, attempt: &AttemptState, cancel: &AtomicBool) -> bool {
+    accelerated && !attempt.ready && attempt.reaped && !cancel.load(Ordering::Relaxed)
+}
+
+struct LaunchPlan {
+    binary: PathBuf,
+    device: Option<Device>,
+    layers: u32,
+    diagnostic: Option<String>,
+}
+
+fn run_attempt(config: &Config, model: &Path, plan: &LaunchPlan, cancel: &AtomicBool, tx: &mpsc::Sender<Event>, attempt: &mut AttemptState) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { return Ok(()); }
+    let binary = &plan.binary;
+    let device = plan.device.as_ref();
+    if let Some(reason) = &plan.diagnostic {
+        let _ = tx.send(Event::Diagnostic(format!("{reason} Using bundled CPU for this launch. GPU preferences are unchanged.")));
+    }
+    if let Some(device) = device {
+        let model_bytes = fs::metadata(model).map_err(|e| format!("Cannot read model size: {e}"))?.len();
         let headroom_mib = model_bytes.div_ceil(1_048_576).saturating_add(2048);
         let memory = device.free_mib.map_or_else(|| "free memory unknown".into(), |mib| format!("{mib} MiB reported free"));
         let caution = if device.free_mib.is_none_or(|mib| mib < headroom_mib) {
-            " Full model offload is not estimated to fit with a 2 GiB reserve. Use conservative layers or /runtime cpu."
+            " Full offload may not fit with a 2 GiB reserve."
         } else { "" };
+        let source = if config.automatic_layers { "Recommended" } else { "Requested" };
         let _ = tx.send(Event::Diagnostic(format!(
-            "{} validated {} ({memory}). Requested {} GPU layers.{caution}",
-            device.family.label(), device.id, config.profile.gpu_layers,
+            "{} validated {} ({memory}). {source} {} GPU layers.{caution}",
+            device.family.label(), device.id, plan.layers,
         )));
     }
 
     #[cfg(windows)]
     let job = {
         let job = EngineJob::new().map_err(|e| format!("Cannot create Windows engine job: {e}"))?;
-        if !runtime_preflight(&binary, cancel, &job)? {
+        if !runtime_preflight(binary, cancel, &job)? {
             return Ok(());
         }
         job
@@ -272,19 +325,18 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Cannot reserve local port: {e}"))?;
     let port = reservation.local_addr().map_err(|e| e.to_string())?.port();
     let api_key = new_api_key().map_err(|error| format!("Cannot generate a local engine API key: {error}"))?;
-    let mut command = Command::new(&binary);
+    let mut command = Command::new(binary);
     command.env("LLAMA_API_KEY", api_key.as_ref()).env_remove("LLAMA_ARG_API_KEY_FILE");
-    let layers = device.as_ref().map_or(0, |_| config.profile.gpu_layers);
-    command.arg("-m").arg(&model)
+    command.arg("-m").arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
             "--alias", "local", "--ctx-size", &config.profile.context.to_string(),
-            "--n-gpu-layers", &layers.to_string(), "--threads", &config.threads.to_string(), "--parallel", "1"])
+            "--n-gpu-layers", &plan.layers.to_string(), "--threads", &config.threads.to_string(), "--parallel", "1"])
         .stdin(Stdio::null()).stdout(Stdio::null());
-    if let Some(device) = &device {
+    if let Some(device) = device {
         command.args(["--device", &device.id]).stderr(Stdio::piped());
     } else {
         command.env_remove("LLAMA_ARG_DEVICE").stderr(Stdio::null());
-        if config.runtime != Runtime::Custom || fallback.is_some() {
+        if config.runtime != Runtime::Custom || plan.diagnostic.is_some() {
             command.args(["--device", "none"]);
         }
     }
@@ -296,7 +348,9 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     }
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
     drop(reservation);
-    let mut child = OwnedChild(command.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?);
+    let child = command.spawn().map_err(|e| format!("Cannot start llama-server: {e}"))?;
+    attempt.reaped = false;
+    let mut child = AttemptChild(child, &mut attempt.reaped);
     #[cfg(windows)]
     if let Err(error) = job.attach(&child.0) {
         if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
@@ -306,13 +360,12 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     }
     let offload_report = child.0.stderr.take().map(read_offload_report);
     let started = Instant::now();
-    let mut ready = false;
     loop {
         if cancel.load(Ordering::Relaxed) { return Ok(()); }
         if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
-            return Err(engine_exit_message(status, ready));
+            return Err(engine_exit_message(status, attempt.ready));
         }
-        if !ready {
+        if !attempt.ready {
             let remaining = START_TIMEOUT.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(format!(
@@ -324,14 +377,14 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
                 if let Some(status) = child.0.try_wait().map_err(|e| format!("Cannot check engine process: {e}"))? {
                     return Err(engine_exit_message(status, false));
                 }
-                ready = true;
+                attempt.ready = true;
                 let elapsed = started.elapsed();
                 let layers = offload_report.as_ref().and_then(|report| report.recv_timeout(Duration::from_millis(75)).ok());
-                let runtime = runtime::active_label(device.as_ref(), layers);
+                let runtime = runtime::active_label(device, layers);
                 if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, elapsed, runtime)).is_err() { return Ok(()); }
             }
         }
-        let wait = if ready {
+        let wait = if attempt.ready {
             POLL_INTERVAL
         } else {
             POLL_INTERVAL.min(START_TIMEOUT.saturating_sub(started.elapsed()))
@@ -340,15 +393,40 @@ fn run_engine(config: Config, cancel: &AtomicBool, tx: &mpsc::Sender<Event>) -> 
     }
 }
 
-fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool)
-    -> Result<(PathBuf, Option<Device>, Option<String>), String>
-{
+fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool) -> Result<LaunchPlan, String> {
+    if config.runtime == Runtime::Auto {
+        if !config.automatic_layers && config.profile.gpu_layers == 0 {
+            return cpu_fallback(cpu_path, "Manual CPU-only preference selected.".into());
+        }
+        let root = package_root();
+        let canonical_root = root.canonicalize().map_err(|error| format!("Cannot locate packaged runtimes: {error}"))?;
+        let model_bytes = crate::hardware::model_size(config.model.as_deref());
+        let hardware = Hardware::detect();
+        let adapters = crate::hardware::detected_adapters();
+        let order = if adapters.iter().any(|adapter| adapter.vendor_id == 0x10de) {
+            [Runtime::Cuda, Runtime::Vulkan]
+        } else { [Runtime::Vulkan, Runtime::Cuda] };
+        for family in order {
+            if cancel.load(Ordering::Relaxed) { return Err("Engine startup cancelled.".into()); }
+            let candidate = family.bundled_path(&canonical_root);
+            let Ok(binary) = validate_runtime(&candidate) else { continue; };
+            if binary != candidate { continue; } // Auto only trusts the canonical package slot.
+            let Ok(device) = probe_devices(&binary, family, cancel) else { continue; };
+            let layers = if config.automatic_layers {
+                runtime::recommended_layers(&device, &adapters, hardware.available_ram, model_bytes)
+            } else { config.profile.gpu_layers };
+            if layers > 0 {
+                return Ok(LaunchPlan { binary, device: Some(device), layers, diagnostic: None });
+            }
+        }
+        return cpu_fallback(cpu_path, "Auto found no compatible device with sufficient verified memory and topology for offload.".into());
+    }
     if config.runtime.should_probe(config.profile.gpu_layers) {
         let accelerated = validate_runtime(&config.binary).and_then(|binary| {
             probe_devices(&binary, config.runtime, cancel).map(|device| (binary, device))
         });
         match accelerated {
-            Ok((binary, device)) => return Ok((binary, Some(device), None)),
+            Ok((binary, device)) => return Ok(LaunchPlan { binary, device: Some(device), layers: config.profile.gpu_layers, diagnostic: None }),
             Err(error) if !cancel.load(Ordering::Relaxed) => return cpu_fallback(cpu_path, error),
             Err(error) => return Err(error),
         }
@@ -356,12 +434,12 @@ fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool)
     if matches!(config.runtime, Runtime::Cuda | Runtime::Vulkan | Runtime::Hip) {
         return cpu_fallback(cpu_path, "GPU layers are set to zero.".into());
     }
-    Ok((validate_runtime(&config.binary)?, None, None))
+    Ok(LaunchPlan { binary: validate_runtime(&config.binary)?, device: None, layers: 0, diagnostic: None })
 }
 
-fn cpu_fallback(cpu_path: &Path, reason: String) -> Result<(PathBuf, Option<Device>, Option<String>), String> {
+fn cpu_fallback(cpu_path: &Path, reason: String) -> Result<LaunchPlan, String> {
     let binary = validate_runtime(cpu_path).map_err(|error| format!("{reason} Bundled CPU fallback unavailable: {error}"))?;
-    Ok((binary, None, Some(reason)))
+    Ok(LaunchPlan { binary, device: None, layers: 0, diagnostic: Some(reason) })
 }
 
 fn probe_devices(binary: &Path, requested: Runtime, cancel: &AtomicBool) -> Result<Device, String> {
@@ -759,10 +837,27 @@ mod tests {
         config.binary = Runtime::Cuda.bundled_path(&root.0);
         config.profile.gpu_layers = 20;
         let cancel = AtomicBool::new(false);
-        let (path, device, reason) = prepare_runtime(&config, &fallback, &cancel).unwrap();
-        assert_eq!(path, fallback.canonicalize().unwrap());
-        assert!(device.is_none() && reason.is_some());
+        let plan = prepare_runtime(&config, &fallback, &cancel).unwrap();
+        assert_eq!(plan.binary, fallback.canonicalize().unwrap());
+        assert!(plan.device.is_none() && plan.diagnostic.is_some());
+        assert_eq!(plan.layers, 0);
         assert_eq!(config.profile.gpu_layers, 20);
+    }
+
+    #[test]
+    fn retry_only_applies_to_a_failed_accelerated_start_without_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut attempt = AttemptState { ready: false, reaped: true };
+        assert!(may_retry_cpu(true, &attempt, &cancel));
+        assert!(!may_retry_cpu(false, &attempt, &cancel));
+        attempt.reaped = false;
+        assert!(!may_retry_cpu(true, &attempt, &cancel));
+        attempt.reaped = true;
+        attempt.ready = true;
+        assert!(!may_retry_cpu(true, &attempt, &cancel));
+        attempt.ready = false;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!may_retry_cpu(true, &attempt, &cancel));
     }
 
     #[test]

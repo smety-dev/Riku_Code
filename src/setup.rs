@@ -11,14 +11,11 @@ use std::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{DEFAULT, ModelSpec};
+use crate::catalog::ModelSpec;
+#[cfg(test)]
+use crate::catalog::DEFAULT;
 
-pub const FILE_NAME: &str = DEFAULT.file_name;
 const DISK_RESERVE: u64 = 512 * 1024 * 1024;
-
-pub fn description() -> String {
-    format!("Catalog:\n{}\n/setup use [PATH] verifies an existing catalog copy offline; /setup download downloads and verifies it; /engine gguf PATH selects a trusted model.", crate::catalog::summary())
-}
 
 enum Operation {
     Download(PathBuf),
@@ -36,12 +33,12 @@ pub struct Download {
     model: &'static ModelSpec,
 }
 impl Download {
-    pub fn start(root: PathBuf) -> Result<Self, String> {
-        Self::spawn(Operation::Download(root), DEFAULT)
+    pub fn start(root: PathBuf, model: &'static ModelSpec) -> Result<Self, String> {
+        Self::spawn(Operation::Download(root), model)
     }
 
-    pub fn use_existing(path: PathBuf) -> Result<Self, String> {
-        Self::spawn(Operation::UseExisting(path), DEFAULT)
+    pub fn use_existing(path: PathBuf, model: &'static ModelSpec) -> Result<Self, String> {
+        Self::spawn(Operation::UseExisting(path), model)
     }
 
     fn spawn(operation: Operation, model: &'static ModelSpec) -> Result<Self, String> {
@@ -63,6 +60,7 @@ impl Download {
         }).map_err(|e| e.to_string())?;
         Ok(Self { cancel, bytes, verifying, rx, worker: Some(worker), started, local_only, model })
     }
+    pub fn model(&self) -> &'static ModelSpec { self.model }
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
     pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
     pub fn status(&self) -> String {
@@ -116,7 +114,7 @@ fn install(root: &Path, model: &ModelSpec, cancel: &AtomicBool, bytes: &AtomicU6
         return select_existing(&final_path, model.sha256, model.max_bytes, cancel, bytes, verifying);
     }
     if free_bytes(&root).is_some_and(|n| n < model.max_bytes + DISK_RESERVE) {
-        return Err("Insufficient free disk space; allow at least 4.1 GB.".into());
+        return Err("Insufficient free disk space; free enough for the selected model plus a 512 MiB reserve.".into());
     }
     if cancel.load(Ordering::Relaxed) { return Err("Model download cancelled.".into()); }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
@@ -245,7 +243,7 @@ mod tests {
         let initial = transfer_status(0, Duration::ZERO, DEFAULT.estimated_bytes);
         assert!(!initial.contains("MB/s"));
         assert!(!initial.contains("left"));
-        let progress = transfer_status(1_515_000_000, Duration::from_secs(30), DEFAULT.estimated_bytes);
+        let progress = transfer_status(DEFAULT.estimated_bytes / 2, Duration::from_secs(30), DEFAULT.estimated_bytes);
         assert!(progress.contains("~50%"));
         assert!(progress.contains("~50.5 MB/s"));
         assert!(progress.contains("~0m 30s left"));

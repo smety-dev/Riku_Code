@@ -18,20 +18,21 @@ const MAX_BYTES: usize = 16 * 1024;
 pub struct SavedModel {
     path: PathBuf,
     portable: bool,
-    pub catalog: bool,
+    pub catalog_id: Option<String>,
 }
 
 impl SavedModel {
-    pub fn from_selection(root: &Path, path: &Path, catalog: bool) -> io::Result<Self> {
+    pub fn from_selection(root: &Path, path: &Path, catalog_id: Option<&str>) -> io::Result<Self> {
+        let catalog_id = catalog_id.map(str::to_owned);
         let absolute = if path.is_absolute() { path.to_path_buf() } else { std::path::absolute(path)? };
         // Keep explicitly selected external paths as entered, including Unicode.
         if let (Ok(root), Ok(resolved)) = (root.canonicalize(), absolute.canonicalize())
             && let Ok(relative) = resolved.strip_prefix(root)
             && portable_model_path(relative)
         {
-            return Ok(Self { path: relative.into(), portable: true, catalog });
+            return Ok(Self { path: relative.into(), portable: true, catalog_id });
         }
-        Ok(Self { path: absolute, portable: false, catalog })
+        Ok(Self { path: absolute, portable: false, catalog_id })
     }
 
     pub fn resolve(&self, root: &Path) -> io::Result<PathBuf> {
@@ -95,7 +96,13 @@ impl Preferences {
                 _ => return Err(invalid_model()),
             };
             let catalog = value["catalog"].as_bool().ok_or_else(invalid_model)?;
-            Ok(SavedModel { path, portable, catalog })
+            let catalog_id = match (catalog, value.get("catalog_id")) {
+                (false, None | Some(Value::Null)) => None,
+                (true, None) => Some(crate::catalog::DEFAULT.id.into()),
+                (true, Some(Value::String(id))) if crate::catalog::find(id).is_some() => Some(id.clone()),
+                _ => return Err(invalid_model()),
+            };
+            Ok(SavedModel { path, portable, catalog_id })
         }).transpose()?;
         Ok(Self {
             context: number("context", engine::valid_context)?,
@@ -117,7 +124,8 @@ impl Preferences {
             data["model"] = json!({
                 "kind": if model.portable { "portable" } else { "external" },
                 "path": path,
-                "catalog": model.catalog,
+                "catalog": model.catalog_id.is_some(),
+                "catalog_id": model.catalog_id,
             });
         }
         Self::parse(data.clone())?;
@@ -228,6 +236,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_catalog_settings_migrate_and_unknown_ids_fail_closed() {
+        let legacy = json!({"version":1,"model":{"kind":"portable","path":"models/old.gguf","catalog":true}});
+        let prefs = Preferences::parse(legacy.clone()).unwrap();
+        assert_eq!(prefs.model.unwrap().catalog_id.as_deref(), Some(crate::catalog::DEFAULT.id));
+        let mut changed = legacy;
+        changed["model"]["catalog_id"] = json!(crate::catalog::LIGHT.id);
+        let prefs = Preferences::parse(changed.clone()).unwrap();
+        assert_eq!(prefs.model.unwrap().catalog_id.as_deref(), Some(crate::catalog::LIGHT.id));
+        changed["model"]["catalog_id"] = json!("unknown");
+        assert!(Preferences::parse(changed).is_err());
+    }
+
+    #[test]
     fn defaults_and_valid_round_trip() {
         let root = TestRoot::new();
         assert_eq!(load(&root.0).unwrap(), Preferences::default());
@@ -269,7 +290,7 @@ mod tests {
         let relative = Path::new("models").join("liš ka.gguf");
         fs::create_dir(old.0.join("models")).unwrap();
         fs::write(old.0.join(&relative), b"GGUF").unwrap();
-        let model = SavedModel::from_selection(&old.0, &old.0.join(&relative), true).unwrap();
+        let model = SavedModel::from_selection(&old.0, &old.0.join(&relative), Some(crate::catalog::DEFAULT.id)).unwrap();
         assert!(model.portable);
         assert!(model.resolve(&new.0).is_err());
         fs::create_dir(new.0.join("models")).unwrap();
@@ -278,7 +299,7 @@ mod tests {
 
         let external = old.0.join("externí model.gguf");
         fs::write(&external, b"GGUF").unwrap();
-        let model = SavedModel::from_selection(&new.0, &external, false).unwrap();
+        let model = SavedModel::from_selection(&new.0, &external, None).unwrap();
         assert!(!model.portable);
         assert_eq!(model.resolve(&new.0).unwrap(), external);
     }
