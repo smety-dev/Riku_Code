@@ -11,7 +11,9 @@ Use this map to navigate directly to the relevant source. It describes the basel
 | src/mascot.rs | Original fox visual assets/animation. |
 | src/engine.rs | Config, Manager, State/Event, OwnedChild, run_engine, runtime_preflight, engine_ready, probe_status, validate_gguf, package_root, discover_models. Managed engine startup/stop and authentication. |
 | src/engine_job.rs | Windows job ownership and kill-on-close cleanup; child-fixture regression test. |
-| src/hardware.rs | Hardware::detect, RAM via GlobalMemoryStatusEx, logical CPUs, Profile and conservative CPU recommendation; no GPU inventory. |
+| src/hardware.rs, src/windows_hardware.rs | Memory and CPU topology snapshot, background DXGI and Direct3D 12 adapter inventory, separate shared/dedicated memory and conservative CPU recommendations. |
+| src/runtime.rs | Supported local runtime families, package candidates, strict native device list parsing and runtime-reported model layer offload. |
+| src/catalog.rs | Typed model metadata, size estimates, transfer bounds, license, source and pinned URL/digest. |
 | src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 added TokenMetrics and usage parsing. |
 | src/setup.rs | Fixed GGUF catalog, shared local verification and download workers, size and SHA-256 checks, temporary directories and non-overwriting hard-link publication. |
 | src/settings.rs | Versioned portable preferences, bounded validation, relative and absolute model paths, same-directory file replacement. |
@@ -22,7 +24,7 @@ Use this map to navigate directly to the relevant source. It describes the basel
 
 User input -> App command dispatch -> Request -> inference worker -> local curl -> backend -> decoded Update channel -> App::tick -> UI/transcript. The active turn collects final text and reasoning separately. Only successful nonempty final answers enter bounded conversational history. Esc signals cancellation. Do not block the UI thread on network, hashing, model loading or unbounded I/O.
 
-Managed engine: Config -> validate executable/model -> model-free version preflight -> reserve/release local port -> spawn owned llama-server -> attach Windows job -> health + unauthorized/authenticated model-list probes -> Connection (port, private launch key) -> inference. Closing/stopping the owned job must not terminate unrelated servers. Authentication is local HTTP, not TLS or a same-user security sandbox.
+Managed engine: Config -> validate model and selected runtime -> probe local GPU devices when requested -> CPU fallback if needed -> model-free version preflight -> reserve/release local port -> spawn owned llama-server -> attach Windows job -> health + unauthorized/authenticated model-list probes -> Connection (port, private launch key) -> inference. Closing/stopping the owned job must not terminate unrelated servers. Authentication is local HTTP, not TLS or a same-user security sandbox.
 
 Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary file -> size/magic/SHA-256 checks -> non-overwriting publication -> selected model. Existing catalog files are verified before selection. Never silently replace them.
 
@@ -34,7 +36,7 @@ Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary fil
 - Ollama uses /api/chat, boolean think, message.content/thinking, done/done_reason. Final eval_count and eval_duration (ns) can yield generation rate as implemented in #8. External native requests are not forced to use managed-only options.
 - System curl.exe is invoked without shell, proxy, or public endpoint for inference. Managed key and JSON travel through stdin, not command-line arguments. Preserve these properties.
 - Engine defaults: context based on available RAM; GPU layers 0. Config currently holds executable, selected optional model and Profile. Paths can contain spaces and Unicode. Portable root is the executable's directory.
-- Model identity and exact pinned SHA are in THIRD_PARTY.md and setup.rs. Do not duplicate or invent catalog hashes.
+- Model identity and exact pinned SHA are in THIRD_PARTY.md and catalog.rs. Do not duplicate or invent catalog hashes.
 
 ## Suggested change locations
 

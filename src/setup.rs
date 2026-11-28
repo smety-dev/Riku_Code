@@ -11,15 +11,13 @@ use std::{
 };
 use sha2::{Digest, Sha256};
 
-const ESTIMATED_BYTES: u64 = 3_030_000_000;
-pub const FILE_NAME: &str = "Qwen3.5-4B-Q4_K_M.gguf";
-const URL: &str = "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf";
-const SHA256: &str = "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14";
-const MAX_BYTES: u64 = 3_500_000_000;
+use crate::catalog::{DEFAULT, ModelSpec};
+
+pub const FILE_NAME: &str = DEFAULT.file_name;
 const DISK_RESERVE: u64 = 512 * 1024 * 1024;
 
-pub fn description() -> &'static str {
-    "Qwen3.5 4B Q4_K_M (approx. 3.03 GB, Apache-2.0, ggml-org). /setup use [PATH] verifies an existing copy offline; /setup download downloads and verifies it; /engine gguf PATH selects your own trusted model. No automatic download."
+pub fn description() -> String {
+    format!("Catalog:\n{}\n/setup use [PATH] verifies an existing catalog copy offline; /setup download downloads and verifies it; /engine gguf PATH selects a trusted model.", crate::catalog::summary())
 }
 
 enum Operation {
@@ -35,17 +33,18 @@ pub struct Download {
     worker: Option<JoinHandle<()>>,
     started: Instant,
     local_only: bool,
+    model: &'static ModelSpec,
 }
 impl Download {
     pub fn start(root: PathBuf) -> Result<Self, String> {
-        Self::spawn(Operation::Download(root))
+        Self::spawn(Operation::Download(root), DEFAULT)
     }
 
     pub fn use_existing(path: PathBuf) -> Result<Self, String> {
-        Self::spawn(Operation::UseExisting(path))
+        Self::spawn(Operation::UseExisting(path), DEFAULT)
     }
 
-    fn spawn(operation: Operation) -> Result<Self, String> {
+    fn spawn(operation: Operation, model: &'static ModelSpec) -> Result<Self, String> {
         let local_only = matches!(&operation, Operation::UseExisting(_));
         let started = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -57,12 +56,12 @@ impl Download {
         let (tx, rx) = mpsc::channel();
         let worker = thread::Builder::new().name("riku-model-setup".into()).spawn(move || {
             let result = match operation {
-                Operation::Download(root) => install(&root, &flag, &progress, &checking),
-                Operation::UseExisting(path) => select_existing(&path, SHA256, &flag, &progress, &checking),
+                Operation::Download(root) => install(&root, model, &flag, &progress, &checking),
+                Operation::UseExisting(path) => select_existing(&path, model.sha256, model.max_bytes, &flag, &progress, &checking),
             };
             let _ = tx.send(result);
         }).map_err(|e| e.to_string())?;
-        Ok(Self { cancel, bytes, verifying, rx, worker: Some(worker), started, local_only })
+        Ok(Self { cancel, bytes, verifying, rx, worker: Some(worker), started, local_only, model })
     }
     pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
     pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
@@ -72,21 +71,21 @@ impl Download {
         } else if self.verifying.load(Ordering::Acquire) || self.local_only {
             format!("Verifying SHA-256 · {:.0} MB checked", self.bytes.load(Ordering::Relaxed) as f64 / 1_000_000.0)
         } else {
-            transfer_status(self.bytes.load(Ordering::Relaxed), self.started.elapsed())
+            transfer_status(self.bytes.load(Ordering::Relaxed), self.started.elapsed(), self.model.estimated_bytes)
         }
     }
 }
-fn transfer_status(bytes: u64, elapsed: Duration) -> String {
+fn transfer_status(bytes: u64, elapsed: Duration, estimated_bytes: u64) -> String {
     let mb = bytes as f64 / 1_000_000.0;
-    let percent = (bytes.saturating_mul(100) / ESTIMATED_BYTES).min(99);
+    let percent = (bytes.saturating_mul(100) / estimated_bytes).min(99);
     let status = format!("Downloading model · {mb:.0} MB · ~{percent}%");
     if bytes == 0 || elapsed < Duration::from_secs(1) {
         return status;
     }
     let rate = bytes as f64 / elapsed.as_secs_f64();
     let speed = rate / 1_000_000.0;
-    if bytes < ESTIMATED_BYTES {
-        let eta = ((ESTIMATED_BYTES - bytes) as f64 / rate).ceil() as u64;
+    if bytes < estimated_bytes {
+        let eta = ((estimated_bytes - bytes) as f64 / rate).ceil() as u64;
         format!("{status} · ~{speed:.1} MB/s · ~{}m {:02}s left", eta / 60, eta % 60)
     } else {
         format!("{status} · ~{speed:.1} MB/s")
@@ -109,14 +108,14 @@ impl Drop for Transfer {
     fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
 }
 
-fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &AtomicBool) -> Result<PathBuf, String> {
+fn install(root: &Path, model: &ModelSpec, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &AtomicBool) -> Result<PathBuf, String> {
     fs::create_dir_all(root).map_err(|e| format!("Cannot create model folder: {e}"))?;
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let final_path = root.join(FILE_NAME);
+    let final_path = root.join(model.file_name);
     if final_path.try_exists().map_err(|e| e.to_string())? {
-        return select_existing(&final_path, SHA256, cancel, bytes, verifying);
+        return select_existing(&final_path, model.sha256, model.max_bytes, cancel, bytes, verifying);
     }
-    if free_bytes(&root).is_some_and(|n| n < MAX_BYTES + DISK_RESERVE) {
+    if free_bytes(&root).is_some_and(|n| n < model.max_bytes + DISK_RESERVE) {
         return Err("Insufficient free disk space; allow at least 4.1 GB.".into());
     }
     if cancel.load(Ordering::Relaxed) { return Err("Model download cancelled.".into()); }
@@ -129,7 +128,7 @@ fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &Atom
     let mut command = Command::new(crate::inference::curl_path());
     command.args(["--disable", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https",
         "--location", "--max-redirs", "10", "--fail", "--silent", "--connect-timeout", "15",
-        "--max-time", "7200", "--max-filesize", &MAX_BYTES.to_string(), URL])
+        "--max-time", "7200", "--max-filesize", &model.max_bytes.to_string(), model.url])
         .stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -141,7 +140,7 @@ fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &Atom
         if cancel.load(Ordering::Relaxed) { return Err("Model download cancelled.".into()); }
         let len = fs::metadata(&path).map_err(|e| e.to_string())?.len();
         bytes.store(len, Ordering::Relaxed);
-        if len > MAX_BYTES { return Err("Download exceeded size limit.".into()); }
+        if len > model.max_bytes { return Err("Download exceeded size limit.".into()); }
         if let Some(status) = transfer.0.try_wait().map_err(|e| e.to_string())? {
             if !status.success() {
                 if status.code() == Some(28) {
@@ -156,7 +155,7 @@ fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &Atom
     drop(transfer);
     bytes.store(0, Ordering::Relaxed);
     verifying.store(true, Ordering::Release);
-    verify(&path, SHA256, cancel, bytes)?;
+    verify(&path, model.sha256, model.max_bytes, cancel, bytes)?;
     if cancel.load(Ordering::Relaxed) { return Err("Model download cancelled.".into()); }
     // A hard link is atomic and cannot replace a preexisting destination.
     // Both files are on the same volume. Fail safely on unsupported filesystems.
@@ -164,7 +163,7 @@ fn install(root: &Path, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &Atom
     Ok(final_path)
 }
 
-fn select_existing(path: &Path, expected: &str, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &AtomicBool) -> Result<PathBuf, String> {
+fn select_existing(path: &Path, expected: &str, max_bytes: u64, cancel: &AtomicBool, bytes: &AtomicU64, verifying: &AtomicBool) -> Result<PathBuf, String> {
     if cancel.load(Ordering::Relaxed) { return Err("Model verification cancelled.".into()); }
     let absolute = if path.is_absolute() { path.to_path_buf() } else {
         std::path::absolute(path).map_err(|e| format!("Cannot resolve model path: {e}"))?
@@ -173,15 +172,15 @@ fn select_existing(path: &Path, expected: &str, cancel: &AtomicBool, bytes: &Ato
         return Err("Catalog model file not found. Use /setup use PATH for an existing copy, or /setup download to download it explicitly.".into());
     }
     verifying.store(true, Ordering::Release);
-    verify(&absolute, expected, cancel, bytes)?;
+    verify(&absolute, expected, max_bytes, cancel, bytes)?;
     if cancel.load(Ordering::Relaxed) { return Err("Model verification cancelled.".into()); }
     Ok(absolute)
 }
 
-fn verify(path: &Path, expected: &str, cancel: &AtomicBool, bytes: &AtomicU64) -> Result<(), String> {
+fn verify(path: &Path, expected: &str, max_bytes: u64, cancel: &AtomicBool, bytes: &AtomicU64) -> Result<(), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len > MAX_BYTES { return Err("Model exceeds size limit.".into()); }
+    if len > max_bytes { return Err("Model exceeds size limit.".into()); }
     let mut magic = [0; 4];
     file.read_exact(&mut magic).map_err(|e| e.to_string())?;
     if &magic != b"GGUF" { return Err("Downloaded file is not GGUF.".into()); }
@@ -194,7 +193,7 @@ fn verify(path: &Path, expected: &str, cancel: &AtomicBool, bytes: &AtomicU64) -
         let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if n == 0 { break; }
         total += n as u64;
-        if total > MAX_BYTES { return Err("Model exceeds size limit.".into()); }
+        if total > max_bytes { return Err("Model exceeds size limit.".into()); }
         hash.update(&buffer[..n]);
         bytes.store(total, Ordering::Relaxed);
     }
@@ -233,20 +232,20 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let bytes = AtomicU64::new(0);
         let checking = AtomicBool::new(false);
-        assert_eq!(select_existing(&file, &digest, &cancel, &bytes, &checking).unwrap(), file);
+        assert_eq!(select_existing(&file, &digest, DEFAULT.max_bytes, &cancel, &bytes, &checking).unwrap(), file);
         assert!(checking.load(Ordering::Relaxed));
         assert_eq!(bytes.load(Ordering::Relaxed), b"GGUFfixture".len() as u64);
-        assert!(select_existing(&file, SHA256, &cancel, &bytes, &checking).is_err());
+        assert!(select_existing(&file, DEFAULT.sha256, DEFAULT.max_bytes, &cancel, &bytes, &checking).is_err());
         assert_eq!(fs::read(&file).unwrap().as_slice(), b"GGUFfixture");
         cancel.store(true, Ordering::Relaxed);
-        assert!(verify(&file, &digest, &cancel, &bytes).is_err());
+        assert!(verify(&file, &digest, DEFAULT.max_bytes, &cancel, &bytes).is_err());
     }
     #[test]
     fn transfer_eta_is_approximate_and_omitted_without_samples() {
-        let initial = transfer_status(0, Duration::ZERO);
+        let initial = transfer_status(0, Duration::ZERO, DEFAULT.estimated_bytes);
         assert!(!initial.contains("MB/s"));
         assert!(!initial.contains("left"));
-        let progress = transfer_status(1_515_000_000, Duration::from_secs(30));
+        let progress = transfer_status(1_515_000_000, Duration::from_secs(30), DEFAULT.estimated_bytes);
         assert!(progress.contains("~50%"));
         assert!(progress.contains("~50.5 MB/s"));
         assert!(progress.contains("~0m 30s left"));
@@ -254,8 +253,8 @@ mod tests {
 
     #[test]
     fn catalog_is_fixed_https_with_sha256() {
-        assert!(URL.starts_with("https://huggingface.co/ggml-org/"));
-        assert_eq!(SHA256.len(), 64);
-        assert!(SHA256.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(DEFAULT.url.starts_with("https://huggingface.co/ggml-org/"));
+        assert_eq!(DEFAULT.sha256.len(), 64);
+        assert!(DEFAULT.sha256.bytes().all(|c| c.is_ascii_hexdigit()));
     }
 }

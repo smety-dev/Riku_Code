@@ -37,6 +37,36 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     result
 }
 
+fn assistant_rows(message: &str, width: usize) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    let mut code = false;
+    let mut label = "Riku: ";
+    for line in message.split('\n') {
+        let trimmed = line.trim();
+        if code && trimmed == "```" {
+            code = false;
+            continue;
+        }
+        if !code
+            && let Some(language) = trimmed.strip_prefix("```")
+            && language.len() <= 24
+            && language.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '_' | '#'))
+        {
+            let heading = if language.is_empty() { "Code" } else { language };
+            rows.extend(wrap(&format!("{label}{heading}"), width)
+                .into_iter().map(|row| Line::from(Span::styled(row, accent(ORANGE)))));
+            label = "";
+            code = true;
+            continue;
+        }
+        let text = if code { line.replace('\t', "    ") } else { format!("{label}{line}") };
+        let style = if code { accent(TEXT).bg(BORDER) } else { accent(TEXT) };
+        rows.extend(wrap(&text, width).into_iter().map(|row| Line::from(Span::styled(row, style))));
+        label = "";
+    }
+    rows
+}
+
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BACKGROUND).fg(TEXT)), area);
@@ -83,6 +113,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     let mut rows = Vec::new();
     for (kind, message) in app.live_messages() {
+        if kind == MessageKind::Assistant {
+            rows.extend(assistant_rows(message, sections[1].width as usize));
+            continue;
+        }
         let (prefix, color) = match kind {
             MessageKind::User => ("❯ ", ORANGE),
             MessageKind::Info => ("• ", TEXT),
@@ -124,6 +158,13 @@ mod tests {
             terminal.draw(|frame| render(frame, &App::new())).unwrap();
         }
     }
+    #[test]
+    fn fenced_code_keeps_indentation_and_hides_markers() {
+        let rows = assistant_rows("Example\n```python\n\tprint(2)\n```\nDone", 80);
+        let text: Vec<_> = rows.iter().map(|row| row.spans[0].content.as_ref()).collect();
+        assert_eq!(text, vec!["Riku: Example", "python", "    print(2)", "Done"]);
+    }
+
     #[test]
     fn wrapping_preserves_newlines_and_wide_characters() {
         assert_eq!(wrap("ab\nčd", 2), vec!["ab", "čd"]);

@@ -94,7 +94,7 @@ pub struct Request {
 impl Request {
     fn body(&self) -> Value {
         let mut messages = vec![json!({"role":"system","content":
-            "You are Riku, a local coding and game modding assistant. Answer directly in clear, natural language matching the user. Keep simple answers short. Be accurate and honest. You cannot read files, run commands or edit repositories in this preview."})];
+            "You are Riku. Reply naturally in the user's language. Treat Czech slang like cus and ču as greetings, even without diacritics. Keep greetings and simple answers short. Discuss code when asked. Be honest: you cannot read files, run commands or edit repositories in this preview."})];
         for turn in &self.history {
             messages.push(json!({"role":"user","content":turn.user}));
             messages.push(json!({"role":"assistant","content":turn.assistant}));
@@ -105,6 +105,7 @@ impl Request {
                 let mut body = json!({"model":self.model,"messages":messages,"stream":true,"max_tokens":1024});
                 if self.managed.is_some() {
                     body["stream_options"] = json!({"include_usage": true});
+                    body["cache_prompt"] = json!(true);
                     let budget = self.reasoning.native_budget(&self.prompt);
                     body["chat_template_kwargs"] = json!({"enable_thinking": budget > 0});
                     if budget > 0 {
@@ -143,31 +144,48 @@ pub struct TokenMetrics {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub generation_tps: Option<f64>,
+    pub prompt_ms: Option<f64>,
+    pub prompt_tps: Option<f64>,
+    pub cached_input_tokens: Option<u64>,
+    pub processed_input_tokens: Option<u64>,
 }
 
 impl TokenMetrics {
     fn from_event(backend: Backend, value: &Value) -> Self {
-        let (input_tokens, output_tokens, generation_tps) = match backend {
-            Backend::Native => (
-                value["usage"]["prompt_tokens"].as_u64(),
-                value["usage"]["completion_tokens"].as_u64(),
-                value["timings"]["predicted_per_second"].as_f64(),
-            ),
+        let nonnegative = |number: Option<f64>| number.filter(|n| n.is_finite() && *n >= 0.0);
+        match backend {
+            Backend::Native => {
+                let timings = &value["timings"];
+                let usage = &value["usage"];
+                Self {
+                    input_tokens: usage["prompt_tokens"].as_u64(),
+                    output_tokens: usage["completion_tokens"].as_u64(),
+                    generation_tps: nonnegative(timings["predicted_per_second"].as_f64()),
+                    prompt_ms: nonnegative(timings["prompt_ms"].as_f64()),
+                    prompt_tps: nonnegative(timings["prompt_per_second"].as_f64()),
+                    cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64()
+                        .or_else(|| timings["cache_n"].as_u64()),
+                    processed_input_tokens: timings["prompt_n"].as_u64(),
+                }
+            }
             Backend::Ollama if value["done"] == true => {
-                let output = value["eval_count"].as_u64();
-                let duration_ns = value["eval_duration"].as_u64();
-                let rate = match (output, duration_ns) {
+                let rate = |tokens: Option<u64>, duration_ns: Option<u64>| match (tokens, duration_ns) {
                     (Some(count), Some(ns)) if ns > 0 => Some(count as f64 * 1_000_000_000.0 / ns as f64),
                     _ => None,
                 };
-                (value["prompt_eval_count"].as_u64(), output, rate)
+                let output = value["eval_count"].as_u64();
+                let input = value["prompt_eval_count"].as_u64();
+                let prompt_ns = value["prompt_eval_duration"].as_u64();
+                Self {
+                    input_tokens: input,
+                    output_tokens: output,
+                    generation_tps: rate(output, value["eval_duration"].as_u64()),
+                    prompt_ms: prompt_ns.map(|ns| ns as f64 / 1_000_000.0),
+                    prompt_tps: rate(input, prompt_ns),
+                    ..Self::default()
+                }
             }
-            Backend::Ollama => return Self::default(),
-        };
-        Self {
-            input_tokens,
-            output_tokens,
-            generation_tps: generation_tps.filter(|rate| rate.is_finite() && *rate >= 0.0),
+            Backend::Ollama => Self::default(),
         }
     }
 
@@ -175,13 +193,19 @@ impl TokenMetrics {
         self.input_tokens = newer.input_tokens.or(self.input_tokens);
         self.output_tokens = newer.output_tokens.or(self.output_tokens);
         self.generation_tps = newer.generation_tps.or(self.generation_tps);
+        self.prompt_ms = newer.prompt_ms.or(self.prompt_ms);
+        self.prompt_tps = newer.prompt_tps.or(self.prompt_tps);
+        self.cached_input_tokens = newer.cached_input_tokens.or(self.cached_input_tokens);
+        self.processed_input_tokens = newer.processed_input_tokens.or(self.processed_input_tokens);
     }
 
     pub fn summary(self) -> String {
         let tokens = |count: Option<u64>| count.map_or_else(|| "unavailable".into(), |n| n.to_string());
-        let rate = self.generation_tps.map_or_else(|| "unavailable".into(), |n| format!("{n:.2} tok/s"));
-        format!("Backend metrics: input {} tokens · generated {} tokens (includes reasoning if present) · rate {}",
-            tokens(self.input_tokens), tokens(self.output_tokens), rate)
+        let rate = |value: Option<f64>| value.map_or_else(|| "unavailable".into(), |n| format!("{n:.2} tok/s"));
+        let prompt_time = self.prompt_ms.map_or_else(|| "unavailable".into(), |n| format!("{:.2}s", n / 1000.0));
+        format!("Backend metrics: input {} tokens · generated {} tokens (includes reasoning if present) · rate {}\nPrompt processing: {prompt_time} · {} · processed {} tokens · cached {} tokens",
+            tokens(self.input_tokens), tokens(self.output_tokens), rate(self.generation_tps), rate(self.prompt_tps),
+            tokens(self.processed_input_tokens), tokens(self.cached_input_tokens))
     }
 }
 
@@ -495,7 +519,7 @@ mod tests {
         assert_eq!(decode(Backend::Native,
             r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40},"timings":{"predicted_per_second":5.25}}"#).unwrap(),
             vec![Update::Metrics(TokenMetrics {
-                input_tokens: Some(100), output_tokens: Some(40), generation_tps: Some(5.25),
+                input_tokens: Some(100), output_tokens: Some(40), generation_tps: Some(5.25), ..TokenMetrics::default()
             })]);
     }
 
@@ -504,8 +528,24 @@ mod tests {
         assert_eq!(decode(Backend::Ollama,
             r#"{"done":true,"done_reason":"stop","prompt_eval_count":15,"eval_count":20,"eval_duration":4000000000}"#).unwrap(),
             vec![Update::Metrics(TokenMetrics {
-                input_tokens: Some(15), output_tokens: Some(20), generation_tps: Some(5.0),
+                input_tokens: Some(15), output_tokens: Some(20), generation_tps: Some(5.0), ..TokenMetrics::default()
             }), Update::Finish(FinishReason::Stop), Update::Done]);
+    }
+
+    #[test]
+    fn native_prompt_metrics_use_reported_cache_and_processing_only() {
+        let metrics = TokenMetrics::from_event(Backend::Native, &json!({
+            "usage": {"prompt_tokens": 293, "prompt_tokens_details": {"cached_tokens": 100}},
+            "timings": {"cache_n": 90, "prompt_n": 188, "prompt_ms": 1200.5, "prompt_per_second": 156.6}
+        }));
+        assert_eq!(metrics.cached_input_tokens, Some(100));
+        assert_eq!(metrics.processed_input_tokens, Some(188));
+        assert_eq!(metrics.prompt_ms, Some(1200.5));
+        assert_eq!(metrics.prompt_tps, Some(156.6));
+        assert_eq!(TokenMetrics::from_event(Backend::Native, &json!({
+            "timings": {"cache_n": 0, "prompt_ms": -1}
+        })).cached_input_tokens, Some(0));
+        assert!(!metrics.summary().contains("processed 193"));
     }
 
     #[test]

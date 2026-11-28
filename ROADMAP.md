@@ -16,7 +16,8 @@
 - [x] Owner verified managed model startup and offline CPU inference on Windows 11 with Qwen3.5-4B Q4_K_M
 - [ ] Retest adaptive reasoning, completion, cancellation and forced engine cleanup on physical Windows hardware
 - [x] Portable settings and offline selection of an existing verified catalog model
-- [ ] GPU detection and runtime variants; additional model recommendations
+- [x] Windows hardware inventory and explicit local CPU/CUDA/Vulkan/HIP runtime selection foundation
+- [ ] Validate representative NVIDIA, AMD and Intel acceleration and introduce a verified smaller model
 
 ## Next stages
 

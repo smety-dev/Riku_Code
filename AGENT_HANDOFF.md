@@ -27,17 +27,16 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 
 ## Implementation handoff — developer
 
-- Task: SETTINGS-01 plus owner-requested GitHub Actions changes.
+- Task: HARDWARE-01 and adaptive performance, owner assignment superseding the earlier SETTINGS-01 review entry.
 - Revision: 1
 - Status: READY_FOR_REVIEW
-- Base / branch: main `1b2dfa48313c8f74f3285b6a11a815dd362d1c1d` / `feature/portable-settings-and-ci`. Review the PR head.
-- Implemented: explicit versioned save/reset, bounds and validation, package-relative model paths, restoration without auto-start, cancellable offline catalog verification and approximate transfer progress. A restored catalog model is rehashed on explicit engine start. Trusted manual models keep a header check at engine startup.
-- Files / design: `src/settings.rs` and App/setup/engine integration. Windows replacement uses `MoveFileExW` with replacement and write-through flags and a same-directory temporary file. Runtime path, external backend model, credentials and conversation are session-only. GitHub Actions preserves the `test-build` job, conditionally skips Cargo only for Markdown changes, and moves the single release build and existing packaging script to manual Windows Portable Preview.
-- Tests run / results: local PowerShell/Git fixtures passed documentation-only PR/push, source/mixed changes, a move across the docs boundary, an initial-push/zero-base case and manual dispatch. Static review completed.
-- Tests not run / blockers: Cargo unavailable locally. Windows Rust tests, GitHub job integration and manual preview packaging are unverified. No physical GGUF test this session.
-- Limitations: transfer ETA uses the catalog's approximate size. Existing downloads start a fresh retry where needed; resume is deferred. Explicit saves in concurrent instances use the last successfully published selection. Catalog verification is session-local and does not lock the selected file against external edits.
-- Manual owner checks: see NEXT_TASK.md. Dispatch Windows Portable Preview explicitly for a reviewable artifact, and reuse the already downloaded GGUF.
-- Questions for reviewer: confirm the required Windows check context is still `test-build`, optional packaging dispatch provides both expected artifacts, and rehash-on-start is acceptable on the target CPU.
+- Base / branch: `b9801fa479bd268eb3542906d41ae537e5e014a8` / `feature/windows-hardware-runtime`. Review the PR head.
+- Implemented: background Windows inventory with native topology/registry/DXGI/D3D12, model-aware CPU profile, trusted local CUDA/Vulkan/HIP candidate selection and validation, CPU fallback, structured pinned catalog, prompt/cache telemetry from the local backend, concise language prompt, restored managed status and fenced-code styling.
+- Decisions: DXGI shared memory is a limit and excluded from dedicated capacity guidance; UMA is a memory topology. An executable and detected adapter alone do not verify acceleration. Launch requires a matching device, a nonzero manual layer preference and runtime-side layer diagnostics for an explicit offload claim. Existing settings schema and CPU package remain compatible; runtime path and CPU thread overrides are session-only. No runtime downloads or new model artifacts added.
+- Tests run / results: Windows native API smoke fixture exercised the exact COM method slots and topology records, returning 4C/8T, Radeon Vega 8, D3D12 available and UMA. Windows registry identity read succeeded. Cargo unavailable locally.
+- Tests not run / blockers: Rust compilation and regression tests, new app behavior on physical hardware, and accelerated inference. CI was left for independent review.
+- Manual owner checks: see NEXT_TASK.md. Compare platform inventory, explicit CPU fallback and reported actual offload on a compatible driver with an existing verified model.
+- Limitations: model size and headroom are estimates; DXGI capacity does not identify free VRAM. No automatic layer tuning, no automatic retry after model load begins, and persisted catalog selection still refers to the sole pinned model. Other Markdown remains plain text.
 
 ## Status vocabulary
 

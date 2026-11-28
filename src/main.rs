@@ -1,10 +1,14 @@
 mod app;
+mod catalog;
 mod engine;
 #[cfg(windows)]
 mod engine_job;
 mod hardware;
+#[cfg(windows)]
+mod windows_hardware;
 mod inference;
 mod mascot;
+mod runtime;
 mod settings;
 mod setup;
 mod ui;
