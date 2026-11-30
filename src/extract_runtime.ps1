@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+# Load the .NET Framework assemblies without depending on PowerShell module autoloading.
+[void][Reflection.Assembly]::Load('System.IO.Compression, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
+[void][Reflection.Assembly]::Load('System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
 $zip = [IO.Compression.ZipFile]::OpenRead($env:RIKU_RUNTIME_ARCHIVE)
 try {
     if ($zip.Entries.Count -gt 512) { throw 'Too many archive entries' }
@@ -8,7 +10,7 @@ try {
     $prefix = $root.TrimEnd([char]92, [char]47) + [IO.Path]::DirectorySeparatorChar
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $total = 0L
-    $buffer = New-Object byte[] 65536
+    $buffer = [byte[]]::new(65536)
     foreach ($entry in $zip.Entries) {
         $name = $entry.FullName.Replace('\', '/')
         $directory = $name.EndsWith('/')

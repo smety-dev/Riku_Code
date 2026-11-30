@@ -166,6 +166,31 @@ mod windows {
         Ok(())
     }
 
+    fn extract(archive: &Path, unpacked: &Path, diagnostics: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        // Redirect to staging so PowerShell cannot block on a full pipe while we wait.
+        let stderr = OpenOptions::new().write(true).create_new(true).open(diagnostics)
+            .map_err(|error| format!("Cannot create extraction diagnostics: {error}"))?;
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut powershell = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        powershell.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("extract_runtime.ps1")])
+            .env("RIKU_RUNTIME_ARCHIVE", archive).env("RIKU_RUNTIME_STAGE", unpacked)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(stderr));
+        let result = run(&mut powershell, "Verified ZIP extraction", Duration::from_secs(60), cancel, || Ok(()));
+        drop(powershell);
+        result.map_err(|message| {
+            let mut bytes = Vec::new();
+            if let Ok(file) = File::open(diagnostics) {
+                let _ = file.take(4096).read_to_end(&mut bytes);
+            }
+            let detail: String = String::from_utf8_lossy(&bytes).chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            let detail = detail.trim();
+            if detail.is_empty() { message } else { format!("{message}\n{detail}") }
+        })
+    }
+
     pub(super) fn install(root: PathBuf, package: &Package, cancel: &AtomicBool) -> Result<(), String> {
         let root = root.canonicalize().map_err(|error| format!("Cannot locate the package folder: {error}"))?;
         let destination = root.join(format!("engine-{}", package.id));
@@ -195,13 +220,7 @@ mod windows {
 
         let unpacked = stage.0.join("unpacked");
         fs::create_dir(&unpacked).map_err(|error| error.to_string())?;
-        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let mut powershell = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-        powershell.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("extract_runtime.ps1")])
-            .env("RIKU_RUNTIME_ARCHIVE", &archive).env("RIKU_RUNTIME_STAGE", &unpacked)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        run(&mut powershell, "Verified ZIP extraction", Duration::from_secs(60), cancel, || Ok(()))?;
+        extract(&archive, &unpacked, &stage.0.join("extract.stderr"), cancel)?;
         check_cancel(cancel)?;
 
         let mut directories = vec![unpacked.clone()];
@@ -246,6 +265,17 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn failed_extraction_includes_powershell_error() {
+            let root = crate::settings::TestRoot::new();
+            let archive = root.0.join("invalid.zip");
+            fs::write(&archive, b"not a ZIP").unwrap();
+            let error = extract(&archive, &root.0, &root.0.join("stderr"), &AtomicBool::new(false))
+                .unwrap_err();
+            assert!(error.contains("Verified ZIP extraction failed"), "{error}");
+            assert!(error.contains("OpenRead"), "{error}");
+        }
 
         #[test]
         fn pinned_digest_cancellation_and_non_replacing_publish() {

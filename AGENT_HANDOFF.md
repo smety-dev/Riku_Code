@@ -38,6 +38,12 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 - Limitations: CUDA and HIP installer packages are deferred; explicit local binaries are still supported. Auto may stay on CPU when GPU identity or available memory cannot be verified. No controlled model quality or throughput claims. Cold benchmark does not evict the operating-system file cache.
 - Manual acceptance: see NEXT_TASK.md. Recommend WORKSPACE-01 once acceptance is complete and owner-approved.
 
+### PR #12 Windows Vulkan installer follow-up
+
+- Reproduced exit code 1 with the pinned b10897 Vulkan ZIP after size and SHA-256 verification. Windows PowerShell 5.1 reported `CouldNotAutoloadMatchingModule` while resolving `Add-Type`. The module copy earlier on the module path was a script module blocked by the active execution policy.
+- Load the same .NET Framework compression assemblies directly and surface PowerShell stderr in the install failure message. The bounded ZIP checks and atomic no-replace publication remain in place.
+- The app command handler installed the real release and refused a second install while preserving an existing sentinel file. All 52 extracted files matched the archive byte for byte. On Windows, cargo test --locked passed 65 tests with one ignored fixture using a workspace-local TEMP directory. GPU inference remains a separate physical acceptance check.
+
 ## Status vocabulary
 
 READY → IN_PROGRESS → READY_FOR_REVIEW → CHANGES_REQUESTED (repeat on same branch) or REVIEWED → owner merge. BLOCKED is allowed with specific evidence. Status labels are a handoff convenience, not a substitute for actual Git/CI evidence.

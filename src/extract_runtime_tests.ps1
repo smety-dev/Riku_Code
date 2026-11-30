@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+[void][Reflection.Assembly]::Load('System.IO.Compression, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
+[void][Reflection.Assembly]::Load('System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
 $checkRoot = Join-Path ([IO.Path]::GetTempPath()) ('riku-zip-fixture-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($checkRoot)
 function Test-Archive([string[]] $names, [bool] $accepted, [int] $attributes = 0, [bool] $verbatim = $false) {
@@ -24,7 +24,15 @@ function Test-Archive([string[]] $names, [bool] $accepted, [int] $attributes = 0
     $env:RIKU_RUNTIME_ARCHIVE = $prefix + $archive
     $env:RIKU_RUNTIME_STAGE = $prefix + $stage
     $result = $true
-    try { & $extractor } catch { if ($accepted) { throw }; $result = $false }
+    try {
+        & {
+            $PSModuleAutoLoadingPreference = 'None'
+            & $extractor
+        }
+    } catch {
+        if ($accepted) { throw }
+        $result = $false
+    }
     if ($result -ne $accepted) { throw ('Unexpected extraction result: ' + ($names -join ', ')) }
     if ([IO.File]::Exists((Join-Path $case 'escape.exe'))) { throw 'Wrote outside staging' }
     if ($accepted -and [IO.File]::ReadAllBytes((Join-Path $stage 'bin\llama-server.exe'))[0] -ne 42) { throw 'Incorrect fixture bytes' }
