@@ -61,3 +61,7 @@ Use the portable artifact from the Windows Portable Preview workflow dispatched 
 7. Send screenshots or exact output, artifact/commit identity, machine, context/mode and measured times. If failed, capture error text and stop rather than repeatedly downloading or reinstalling.
 
 For settings work add the restart/corrupt-config/missing-model checks listed in NEXT_TASK.md. Record new results with date, commit/PR, hardware and outcome. Keep untested cases explicitly unverified.
+
+## GPU-01 and MODEL-02 local validation
+
+Windows PowerShell 5.1 exercised nine synthetic ZIP cases: normal and verbatim-path extraction, parent traversal, an absolute drive path, a reserved filename, an alternate stream path, a case-fold collision, a symlink entry and excessive entry count. All passed. Official Vulkan and model SHA-256 values were checked against release and LFS metadata. No runtime archive or GGUF weights were fetched during validation. Cargo was unavailable, so Rust integration tests and actual GPU inference remain unverified.

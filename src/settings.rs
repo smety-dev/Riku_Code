@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{engine, inference::ReasoningMode};
+use crate::{engine, inference::ReasoningMode, runtime::Runtime};
 
 pub const FILE_NAME: &str = "riku-settings.json";
 const VERSION: u64 = 1;
@@ -18,20 +18,21 @@ const MAX_BYTES: usize = 16 * 1024;
 pub struct SavedModel {
     path: PathBuf,
     portable: bool,
-    pub catalog: bool,
+    pub catalog_id: Option<String>,
 }
 
 impl SavedModel {
-    pub fn from_selection(root: &Path, path: &Path, catalog: bool) -> io::Result<Self> {
+    pub fn from_selection(root: &Path, path: &Path, catalog_id: Option<&str>) -> io::Result<Self> {
+        let catalog_id = catalog_id.map(str::to_owned);
         let absolute = if path.is_absolute() { path.to_path_buf() } else { std::path::absolute(path)? };
         // Keep explicitly selected external paths as entered, including Unicode.
         if let (Ok(root), Ok(resolved)) = (root.canonicalize(), absolute.canonicalize())
             && let Ok(relative) = resolved.strip_prefix(root)
             && portable_model_path(relative)
         {
-            return Ok(Self { path: relative.into(), portable: true, catalog });
+            return Ok(Self { path: relative.into(), portable: true, catalog_id });
         }
-        Ok(Self { path: absolute, portable: false, catalog })
+        Ok(Self { path: absolute, portable: false, catalog_id })
     }
 
     pub fn resolve(&self, root: &Path) -> io::Result<PathBuf> {
@@ -54,10 +55,18 @@ fn portable_model_path(path: &Path) -> bool {
         && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RuntimePreference {
+    pub runtime: Runtime,
+    pub executable: Option<PathBuf>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub context: Option<u32>,
     pub gpu_layers: Option<u32>,
+    pub automatic_layers: Option<bool>,
+    pub runtime: Option<RuntimePreference>,
     pub reasoning: Option<ReasoningMode>,
     pub show_reasoning: Option<bool>,
     pub model: Option<SavedModel>,
@@ -84,6 +93,29 @@ impl Preferences {
         let show_reasoning = object.get("show_reasoning").map(|value| {
             value.as_bool().ok_or_else(|| invalid("invalid show_reasoning"))
         }).transpose()?;
+        let automatic_layers = object.get("gpu_mode").map(|mode| match mode.as_str() {
+            Some("auto") => Ok(true),
+            Some("manual") => Ok(false),
+            _ => Err(invalid("invalid GPU layer mode")),
+        }).transpose()?;
+        let runtime = object.get("runtime").map(|value| {
+            let bad_runtime = || invalid("invalid runtime selection");
+            let key = value["kind"].as_str().ok_or_else(bad_runtime)?;
+            let runtime = if key == "custom" { Runtime::Custom } else {
+                Runtime::from_command(key).filter(|runtime| runtime.key() == key).ok_or_else(bad_runtime)?
+            };
+            let executable = match value.get("executable") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.chars().any(char::is_control) && Path::new(path).is_absolute() => Some(PathBuf::from(path)),
+                _ => return Err(bad_runtime()),
+            };
+            if (runtime == Runtime::Custom && executable.is_none())
+                || (matches!(runtime, Runtime::Auto | Runtime::Cpu) && executable.is_some())
+            {
+                return Err(bad_runtime());
+            }
+            Ok(RuntimePreference { runtime, executable })
+        }).transpose()?;
         let model = object.get("model").map(|value| {
             let invalid_model = || invalid("invalid saved model path or kind");
             let path = value["path"].as_str()
@@ -95,11 +127,19 @@ impl Preferences {
                 _ => return Err(invalid_model()),
             };
             let catalog = value["catalog"].as_bool().ok_or_else(invalid_model)?;
-            Ok(SavedModel { path, portable, catalog })
+            let catalog_id = match (catalog, value.get("catalog_id")) {
+                (false, None | Some(Value::Null)) => None,
+                (true, None) => Some(crate::catalog::DEFAULT.id.into()),
+                (true, Some(Value::String(id))) if crate::catalog::find(id).is_some() => Some(id.clone()),
+                _ => return Err(invalid_model()),
+            };
+            Ok(SavedModel { path, portable, catalog_id })
         }).transpose()?;
         Ok(Self {
             context: number("context", engine::valid_context)?,
             gpu_layers: number("gpu_layers", engine::valid_layers)?,
+            automatic_layers,
+            runtime,
             reasoning,
             show_reasoning,
             model,
@@ -110,6 +150,15 @@ impl Preferences {
         let mut data = json!({"version": VERSION});
         if let Some(context) = self.context { data["context"] = json!(context); }
         if let Some(gpu_layers) = self.gpu_layers { data["gpu_layers"] = json!(gpu_layers); }
+        if let Some(automatic) = self.automatic_layers {
+            data["gpu_mode"] = json!(if automatic { "auto" } else { "manual" });
+        }
+        if let Some(runtime) = &self.runtime {
+            let executable = runtime.executable.as_ref().map(|path| {
+                path.to_str().ok_or_else(|| invalid("runtime executable path is not Unicode"))
+            }).transpose()?;
+            data["runtime"] = json!({"kind": runtime.runtime.key(), "executable": executable});
+        }
         if let Some(mode) = self.reasoning { data["reasoning"] = json!(mode.label().to_ascii_lowercase()); }
         if let Some(visible) = self.show_reasoning { data["show_reasoning"] = json!(visible); }
         if let Some(model) = &self.model {
@@ -117,7 +166,8 @@ impl Preferences {
             data["model"] = json!({
                 "kind": if model.portable { "portable" } else { "external" },
                 "path": path,
-                "catalog": model.catalog,
+                "catalog": model.catalog_id.is_some(),
+                "catalog_id": model.catalog_id,
             });
         }
         Self::parse(data.clone())?;
@@ -228,12 +278,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_and_layer_mode_round_trip_without_trust() {
+        let root = TestRoot::new();
+        let executable = root.0.join("manual").join("llama-server.exe");
+        let preferences = Preferences {
+            runtime: Some(RuntimePreference { runtime: Runtime::Custom, executable: Some(executable) }),
+            gpu_layers: Some(13), automatic_layers: Some(true),
+            ..Preferences::default()
+        };
+        save(&root.0, &preferences, false).unwrap();
+        assert_eq!(load(&root.0).unwrap(), preferences);
+        let raw = fs::read_to_string(root.0.join(FILE_NAME)).unwrap();
+        assert!(!raw.contains("trust"));
+        let legacy = Preferences::parse(json!({"version":1,"gpu_layers":7})).unwrap();
+        assert_eq!(legacy.gpu_layers, Some(7));
+        assert_eq!(legacy.automatic_layers, None);
+        assert!(legacy.runtime.is_none());
+        assert!(Preferences::parse(json!({"version":1,"runtime":{"kind":"cuda","executable":"relative.exe"}})).is_err());
+        assert!(Preferences::parse(json!({"version":1,"gpu_mode":"guess"})).is_err());
+    }
+
+    #[test]
+    fn legacy_catalog_settings_migrate_and_unknown_ids_fail_closed() {
+        let legacy = json!({"version":1,"model":{"kind":"portable","path":"models/old.gguf","catalog":true}});
+        let prefs = Preferences::parse(legacy.clone()).unwrap();
+        assert_eq!(prefs.model.unwrap().catalog_id.as_deref(), Some(crate::catalog::DEFAULT.id));
+        let mut changed = legacy;
+        changed["model"]["catalog_id"] = json!(crate::catalog::LIGHT.id);
+        let prefs = Preferences::parse(changed.clone()).unwrap();
+        assert_eq!(prefs.model.unwrap().catalog_id.as_deref(), Some(crate::catalog::LIGHT.id));
+        changed["model"]["catalog_id"] = json!("unknown");
+        assert!(Preferences::parse(changed).is_err());
+    }
+
+    #[test]
     fn defaults_and_valid_round_trip() {
         let root = TestRoot::new();
         assert_eq!(load(&root.0).unwrap(), Preferences::default());
         let preferences = Preferences {
             context: Some(4096), gpu_layers: Some(12), reasoning: Some(ReasoningMode::Fast),
-            show_reasoning: Some(true), model: None,
+            show_reasoning: Some(true), model: None, ..Preferences::default()
         };
         save(&root.0, &preferences, false).unwrap();
         assert_eq!(load(&root.0).unwrap(), preferences);
@@ -269,7 +353,7 @@ mod tests {
         let relative = Path::new("models").join("liš ka.gguf");
         fs::create_dir(old.0.join("models")).unwrap();
         fs::write(old.0.join(&relative), b"GGUF").unwrap();
-        let model = SavedModel::from_selection(&old.0, &old.0.join(&relative), true).unwrap();
+        let model = SavedModel::from_selection(&old.0, &old.0.join(&relative), Some(crate::catalog::DEFAULT.id)).unwrap();
         assert!(model.portable);
         assert!(model.resolve(&new.0).is_err());
         fs::create_dir(new.0.join("models")).unwrap();
@@ -278,7 +362,7 @@ mod tests {
 
         let external = old.0.join("externí model.gguf");
         fs::write(&external, b"GGUF").unwrap();
-        let model = SavedModel::from_selection(&new.0, &external, false).unwrap();
+        let model = SavedModel::from_selection(&new.0, &external, None).unwrap();
         assert!(!model.portable);
         assert_eq!(model.resolve(&new.0).unwrap(), external);
     }

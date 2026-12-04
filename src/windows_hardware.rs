@@ -163,7 +163,7 @@ struct Architecture {
     cache_coherent_uma: i32,
 }
 
-fn adapters() -> Option<Vec<Adapter>> {
+pub(crate) fn adapters() -> Option<Vec<Adapter>> {
     let mut raw = ptr::null_mut();
     // SAFETY: the IID belongs to IDXGIFactory1 and raw is its writable out-pointer.
     let factory = Com::from_result(unsafe { CreateDXGIFactory1(&FACTORY1, &mut raw) }, raw)?;

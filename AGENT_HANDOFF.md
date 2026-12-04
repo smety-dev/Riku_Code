@@ -27,16 +27,22 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 
 ## Implementation handoff — developer
 
-- Task: HARDWARE-01 and adaptive performance, owner assignment superseding the earlier SETTINGS-01 review entry.
-- Revision: 1
+- Task: GPU-01 & MODEL-02, review corrections on PR #12.
+- Revision: 2
 - Status: READY_FOR_REVIEW
-- Base / branch: `b9801fa479bd268eb3542906d41ae537e5e014a8` / `feature/windows-hardware-runtime`. Review the PR head.
-- Implemented: background Windows inventory with native topology/registry/DXGI/D3D12, model-aware CPU profile, trusted local CUDA/Vulkan/HIP candidate selection and validation, CPU fallback, structured pinned catalog, prompt/cache telemetry from the local backend, concise language prompt, restored managed status and fenced-code styling.
-- Decisions: DXGI shared memory is a limit and excluded from dedicated capacity guidance; UMA is a memory topology. An executable and detected adapter alone do not verify acceleration. Launch requires a matching device, a nonzero manual layer preference and runtime-side layer diagnostics for an explicit offload claim. Existing settings schema and CPU package remain compatible; runtime path and CPU thread overrides are session-only. No runtime downloads or new model artifacts added.
-- Tests run / results: Windows native API smoke fixture exercised the exact COM method slots and topology records, returning 4C/8T, Radeon Vega 8, D3D12 available and UMA. Windows registry identity read succeeded. Cargo unavailable locally.
-- Tests not run / blockers: Rust compilation and regression tests, new app behavior on physical hardware, and accelerated inference. CI was left for independent review.
-- Manual owner checks: see NEXT_TASK.md. Compare platform inventory, explicit CPU fallback and reported actual offload on a compatible driver with an existing verified model.
-- Limitations: model size and headroom are estimates; DXGI capacity does not identify free VRAM. No automatic layer tuning, no automatic retry after model load begins, and persisted catalog selection still refers to the sole pinned model. Other Markdown remains plain text.
+- Base / branch: PR #12 head `1f950df95db8d124d2330c2ebc8154e30dd61998` / `feature/vulkan-model-manager`.
+- Integrity: Vulkan installation retains the exact pinned release ZIP and writes a file manifest. Authorization verifies the ZIP under a read-sharing guard and derives expected executable/DLL/notice digests from its authenticated entries. It rejects changed, added, missing or linked runtime files. The packaged Vulkan slot requires a valid record. Manual runtimes require an explicit, session-only grant. The distributed CPU remains the fallback.
+- Recommendations: catalog block counts 24, 32 and 28 from Qwen model metadata; model sizes and SHA-256 unchanged. Automatic layers use measured device free memory, a matched DXGI adapter, context reserves and padded per-block estimates. Unknown/custom metadata yields CPU. Model guidance uses available RAM and a validated pre-load discrete/UMA snapshot where available.
+- Settings: version-1 schema adds runtime selection and automatic/manual mode. Existing numeric preferences retain manual mode. Settings do not retain trust or start a runtime; an owner must explicitly start.
+- Tests run: prior nine ZIP cases passed again; Windows manifest fixture passed for the valid tree, a forged DLL digest, edited manifest, extra DLL and missing DLL. Official Vulkan release metadata reconfirmed: 31,661,404 bytes, SHA-256 `3d84ca2e70ec806ae028126ed8322f0fbfcc9538eeb09e927a0d83f3e685427d`. Cargo unavailable.
+- Limitations: Rust regressions and physical offload are pending. Installed files are checked before the probe and launch attempt. Same-user modification after verification is outside this boundary. Legacy Vulkan folders require an explicit reinstall; no upgrade over existing files. Memory estimates are conservative and do not establish GPU throughput.
+- Manual acceptance: see NEXT_TASK.md. Validate corruption rejection with a disposable runtime copy and confirm settings restore with no execution or restored manual trust.
+
+### PR #12 Windows Vulkan installer follow-up
+
+- Reproduced exit code 1 with the pinned b10897 Vulkan ZIP after size and SHA-256 verification. Windows PowerShell 5.1 reported `CouldNotAutoloadMatchingModule` while resolving `Add-Type`. The module copy earlier on the module path was a script module blocked by the active execution policy.
+- Load the same .NET Framework compression assemblies directly and surface PowerShell stderr in the install failure message. The bounded ZIP checks and atomic no-replace publication remain in place.
+- The app command handler installed the real release and refused a second install while preserving an existing sentinel file. All 52 extracted files matched the archive byte for byte. On Windows, cargo test --locked passed 65 tests with one ignored fixture using a workspace-local TEMP directory. GPU inference remains a separate physical acceptance check.
 
 ## Status vocabulary
 

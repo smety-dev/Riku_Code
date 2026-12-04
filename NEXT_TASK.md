@@ -1,15 +1,17 @@
 # Work package status
 
-HARDWARE-01 is proposed for review on the development branch. SETTINGS-01 is on main through PR #10. The owner’s physical test evidence is in TEST_RESULTS.md.
+GPU-01 and MODEL-02 are proposed for review. HARDWARE-01 was merged in PR #11.
 
-## Review and manual acceptance
+## Review and physical acceptance
 
-- On the existing Windows notebook, run `/hardware` and `/runtime`. Compare CPU core counts and the Vega adapter’s UMA, dedicated memory and shared-memory limit with Windows.
-- Use the existing GGUF. Restore a saved model, verify the managed engine shows stopped, then start on CPU and record prompt-processing and cache metrics for two similar offline turns.
-- Select an absent CUDA candidate, set a nonzero GPU layer preference and explicitly start. Verify the visible CPU fallback and that the configured GPU override is retained.
-- On a supported machine with an already installed trusted runtime, choose CUDA, Vulkan or HIP, set a small GPU layer count and verify the runtime reports actual model-layer offload. Test manual cancellation and normal and forced shutdown separately.
-- Compare short informal Czech greetings and fenced Python output at context 1024. Existing model files need no new download.
+1. On Windows x64, use the manual portable preview artifact. Run `/runtime packages`, then explicitly approve `/runtime install vulkan`. Confirm the installer reports success and refuses a repeat install over the existing folder. In a disposable copy of the installed folder, alter a bundled DLL and confirm Riku refuses the runtime and keeps the CPU fallback available.
+2. With the existing Qwen3.5 4B, run `/models select qwen3.5-4b PATH`, `/settings save`, restart Riku and confirm the same ID is reverified on explicit engine start. If approved, repeat with the 2B model and compare short prompts under the same conditions.
+3. Select `/runtime auto`, enable `/engine gpu auto`, save and restart Riku, then start the engine explicitly. Record the adapter, runtime validation and reported offloaded layers or the reason for CPU fallback. On the Vega notebook, try a separately approved `/runtime vulkan` with `/engine gpu 2` if Auto declines due to headroom. A successful device probe alone does not demonstrate inference offload.
+4. On a fresh managed start run `/benchmark cold`, then `/benchmark warm` twice. Compare actual prompt/cache metrics, cancellation and continued chat usability. Keep the same model, context, runtime and layer count for each comparison.
+5. With a known compatible CPU bundle, test an accelerated initialization failure if it can be reproduced safely. Verify the original process exits before the single CPU attempt, and cancel during startup to confirm no retry.
+
+Before trying a manual build, select its executable and grant `/runtime trust` explicitly. Restart Riku: preferences should survive, while manual trust must be granted again.
 
 ## Proposed successor
 
-After review and owner approval, validate accelerated backends on representative NVIDIA, AMD and Intel hardware. Then add a smaller verified model and catalog IDs to persisted selection before broadening downloads. Subsequent workspace tools remain a separate assignment.
+After runtime and model management are validated and the owner authorizes it, begin WORKSPACE-01 with an explicit read-only workspace boundary and traversal/junction protections.

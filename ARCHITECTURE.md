@@ -12,6 +12,7 @@ Use this map to navigate directly to the relevant source. It describes the basel
 | src/engine.rs | Config, Manager, State/Event, OwnedChild, run_engine, runtime_preflight, engine_ready, probe_status, validate_gguf, package_root, discover_models. Managed engine startup/stop and authentication. |
 | src/engine_job.rs | Windows job ownership and kill-on-close cleanup; child-fixture regression test. |
 | src/hardware.rs, src/windows_hardware.rs | Memory and CPU topology snapshot, background DXGI and Direct3D 12 adapter inventory, separate shared/dedicated memory and conservative CPU recommendations. |
+| src/runtime_install.rs, src/extract_runtime.ps1 | Explicit Windows x64 catalog install: bounded HTTPS download, pinned size/digest, constrained ZIP extraction and same-volume no-replace publication. The retained pinned ZIP authenticates the installed manifest and file tree before runtime use. |
 | src/runtime.rs | Supported local runtime families, package candidates, strict native device list parsing and runtime-reported model layer offload. |
 | src/catalog.rs | Typed model metadata, size estimates, transfer bounds, license, source and pinned URL/digest. |
 | src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 added TokenMetrics and usage parsing. |
@@ -24,9 +25,9 @@ Use this map to navigate directly to the relevant source. It describes the basel
 
 User input -> App command dispatch -> Request -> inference worker -> local curl -> backend -> decoded Update channel -> App::tick -> UI/transcript. The active turn collects final text and reasoning separately. Only successful nonempty final answers enter bounded conversational history. Esc signals cancellation. Do not block the UI thread on network, hashing, model loading or unbounded I/O.
 
-Managed engine: Config -> validate model and selected runtime -> probe local GPU devices when requested -> CPU fallback if needed -> model-free version preflight -> reserve/release local port -> spawn owned llama-server -> attach Windows job -> health + unauthorized/authenticated model-list probes -> Connection (port, private launch key) -> inference. Closing/stopping the owned job must not terminate unrelated servers. Authentication is local HTTP, not TLS or a same-user security sandbox.
+Managed engine: Config -> validate model and selected runtime -> probe local GPU devices when requested -> CPU fallback if the device plan fails -> model-free version preflight -> reserve/release local port -> spawn owned llama-server -> attach Windows job -> health + unauthorized/authenticated model-list probes -> Connection (port, private launch key) -> inference. Closing/stopping the owned job must not terminate unrelated servers. Authentication is local HTTP, not TLS or a same-user security sandbox.
 
-Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary file -> size/magic/SHA-256 checks -> non-overwriting publication -> selected model. Existing catalog files are verified before selection. Never silently replace them.
+Download: explicit /setup download ID -> worker -> fixed HTTPS URL -> temporary file -> size/magic/SHA-256 checks -> non-overwriting publication -> selected model. Existing catalog files are verified before selection. A persisted ID selects the correct digest and older catalog selections default to the original Qwen.
 
 ## Known integration contracts
 
@@ -40,7 +41,7 @@ Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary fil
 
 ## Suggested change locations
 
-- Portable preferences: App loads settings on startup and saves only through explicit commands. A restored catalog path is verified on explicit engine start before the runtime is spawned.
+- Portable preferences: App loads settings on startup and saves only through explicit commands. A restored catalog model path is verified on explicit engine start before the runtime is spawned. Runtime selection and GPU layer mode are saved, but manual runtime trust is session-only.
 - Model discovery/selection: engine discovery and setup verification helpers; do not bypass catalog verification just because a file name matches.
 - Hardware inventory: hardware.rs or a small platform module, explicit unknown values and no claim that detection equals acceleration.
 - Metrics: inference decoding + App active response state; distinguish backend counts from UI wall-clock metrics.
@@ -49,3 +50,5 @@ Download: explicit /setup download -> worker -> fixed HTTPS URL -> temporary fil
 ## Invariants and validation
 
 Preserve low-memory CPU support, no network for ordinary offline generation, authenticated loopback, responsive TUI, bounded input/output and safe cancellation. Tests are co-located in Rust modules; add small fixture-based regression tests. A Windows CI build does not prove inference, GPU performance or UI experience on physical hardware.
+
+An accelerated attempt owns its process and Job Object. A single CPU retry is eligible only before readiness, after the process is confirmed reaped and provided cancellation has not been requested. Benchmark requests use fixed inference inputs and bypass transcript and turn retention.

@@ -17,7 +17,8 @@
 - [ ] Retest adaptive reasoning, completion, cancellation and forced engine cleanup on physical Windows hardware
 - [x] Portable settings and offline selection of an existing verified catalog model
 - [x] Windows hardware inventory and explicit local CPU/CUDA/Vulkan/HIP runtime selection foundation
-- [ ] Validate representative NVIDIA, AMD and Intel acceleration and introduce a verified smaller model
+- [x] Pinned Vulkan installer, model IDs and isolated local benchmark
+- [ ] Validate GPU offload on representative NVIDIA, AMD and Intel hardware and compare new models under controlled conditions
 
 ## Next stages
 
