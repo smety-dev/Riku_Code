@@ -12,7 +12,7 @@ Use this map to navigate directly to the relevant source. It describes the basel
 | src/engine.rs | Config, Manager, State/Event, OwnedChild, run_engine, runtime_preflight, engine_ready, probe_status, validate_gguf, package_root, discover_models. Managed engine startup/stop and authentication. |
 | src/engine_job.rs | Windows job ownership and kill-on-close cleanup; child-fixture regression test. |
 | src/hardware.rs, src/windows_hardware.rs | Memory and CPU topology snapshot, background DXGI and Direct3D 12 adapter inventory, separate shared/dedicated memory and conservative CPU recommendations. |
-| src/runtime_install.rs, src/extract_runtime.ps1 | Explicit Windows x64 catalog install: bounded HTTPS download, pinned size/digest, constrained ZIP extraction and same-volume no-replace publication. |
+| src/runtime_install.rs, src/extract_runtime.ps1 | Explicit Windows x64 catalog install: bounded HTTPS download, pinned size/digest, constrained ZIP extraction and same-volume no-replace publication. The retained pinned ZIP authenticates the installed manifest and file tree before runtime use. |
 | src/runtime.rs | Supported local runtime families, package candidates, strict native device list parsing and runtime-reported model layer offload. |
 | src/catalog.rs | Typed model metadata, size estimates, transfer bounds, license, source and pinned URL/digest. |
 | src/inference.rs | Backend, ReasoningMode, Request::body, Job, Update, decode, stream, curl_path; SSE/native and Ollama NDJSON decoding, bounded transport and cancellation. PR #8 added TokenMetrics and usage parsing. |
@@ -41,7 +41,7 @@ Download: explicit /setup download ID -> worker -> fixed HTTPS URL -> temporary 
 
 ## Suggested change locations
 
-- Portable preferences: App loads settings on startup and saves only through explicit commands. A restored catalog path is verified on explicit engine start before the runtime is spawned.
+- Portable preferences: App loads settings on startup and saves only through explicit commands. A restored catalog model path is verified on explicit engine start before the runtime is spawned. Runtime selection and GPU layer mode are saved, but manual runtime trust is session-only.
 - Model discovery/selection: engine discovery and setup verification helpers; do not bypass catalog verification just because a file name matches.
 - Hardware inventory: hardware.rs or a small platform module, explicit unknown values and no claim that detection equals acceleration.
 - Metrics: inference decoding + App active response state; distinguish backend counts from UI wall-clock metrics.

@@ -48,6 +48,6 @@ The owner starts each work session. Codex implements; ChatGPT coordinates and re
 
 - Base: main `37a6bba` contains HARDWARE-01 via PR #11.
 - GPU-01 / MODEL-02: pinned opt-in Vulkan, automatic device and layer recommendations, one guarded CPU startup retry, multi-model catalog and migration, isolated local benchmarks and guided setup.
-- Local validation: nine Windows PowerShell ZIP fixtures passed. SHA-256 and size checked against official release and LFS metadata. Rust and GPU validation remain open.
+- Local validation: nine Windows PowerShell ZIP fixtures passed. SHA-256 and size checked against official release and LFS metadata. The revision also passed Windows manifest fixtures for a valid tree, forged digest, edited manifest, missing DLL and extra DLL. Rust and GPU validation remain open.
 - PR #12 Windows follow-up: fixed the PowerShell 5.1 module-loading failure in the Vulkan extractor and surfaced the child error in Riku. The real pinned ZIP installed through the app command handler, and a repeat install preserved the existing runtime. GPU inference remains open.
 - Next: independent review and physical checks in NEXT_TASK.md, then proposed WORKSPACE-01 following owner approval.

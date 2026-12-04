@@ -27,16 +27,16 @@ Shared working mailbox for Riku Code. The owner does not need to copy messages b
 
 ## Implementation handoff — developer
 
-- Task: GPU-01 & MODEL-02, owner-authorized after HARDWARE-01 merged.
-- Revision: 1
+- Task: GPU-01 & MODEL-02, review corrections on PR #12.
+- Revision: 2
 - Status: READY_FOR_REVIEW
-- Base / branch: main `37a6bba507b64e90d252722257fe8312dc3a7c30` / `feature/vulkan-model-manager`. Review the PR head.
-- Implemented: explicit Vulkan download from the b10897 release, pinned archive size and SHA-256, bounded Windows ZIP extraction and atomic no-replace publication. No driver installation. Automatic runtime selection uses verified devices and conservative discrete/UMA memory bounds, with a manual layer override. Retry CPU once after a failed accelerated startup before readiness and confirmed process cleanup.
-- Models: stable catalog ID, offline verification by ID, persistence and legacy migration, RAM-based recommendations and reuse of the selected file. Two additional exact GGUF artifacts are supported. Evidence and upstream licenses are in THIRD_PARTY.md.
-- Benchmark and setup: fixed settings and prompt, separate cache modes, no chat retention, local timing and backend metrics; guided setup preserves explicit approval.
-- Tests run / results: nine Windows PowerShell 5.1 ZIP fixtures passed, including Windows verbatim paths and rejection cases. Verified public release and LFS metadata. Cargo is unavailable; Rust tests, release archive installation and physical GPU/model runs remain unverified. CI left for independent review.
-- Limitations: CUDA and HIP installer packages are deferred; explicit local binaries are still supported. Auto may stay on CPU when GPU identity or available memory cannot be verified. No controlled model quality or throughput claims. Cold benchmark does not evict the operating-system file cache.
-- Manual acceptance: see NEXT_TASK.md. Recommend WORKSPACE-01 once acceptance is complete and owner-approved.
+- Base / branch: PR #12 head `1f950df95db8d124d2330c2ebc8154e30dd61998` / `feature/vulkan-model-manager`.
+- Integrity: Vulkan installation retains the exact pinned release ZIP and writes a file manifest. Authorization verifies the ZIP under a read-sharing guard and derives expected executable/DLL/notice digests from its authenticated entries. It rejects changed, added, missing or linked runtime files. The packaged Vulkan slot requires a valid record. Manual runtimes require an explicit, session-only grant. The distributed CPU remains the fallback.
+- Recommendations: catalog block counts 24, 32 and 28 from Qwen model metadata; model sizes and SHA-256 unchanged. Automatic layers use measured device free memory, a matched DXGI adapter, context reserves and padded per-block estimates. Unknown/custom metadata yields CPU. Model guidance uses available RAM and a validated pre-load discrete/UMA snapshot where available.
+- Settings: version-1 schema adds runtime selection and automatic/manual mode. Existing numeric preferences retain manual mode. Settings do not retain trust or start a runtime; an owner must explicitly start.
+- Tests run: prior nine ZIP cases passed again; Windows manifest fixture passed for the valid tree, a forged DLL digest, edited manifest, extra DLL and missing DLL. Official Vulkan release metadata reconfirmed: 31,661,404 bytes, SHA-256 `3d84ca2e70ec806ae028126ed8322f0fbfcc9538eeb09e927a0d83f3e685427d`. Cargo unavailable.
+- Limitations: Rust regressions and physical offload are pending. Installed files are checked before the probe and launch attempt. Same-user modification after verification is outside this boundary. Legacy Vulkan folders require an explicit reinstall; no upgrade over existing files. Memory estimates are conservative and do not establish GPU throughput.
+- Manual acceptance: see NEXT_TASK.md. Validate corruption rejection with a disposable runtime copy and confirm settings restore with no execution or restored manual trust.
 
 ### PR #12 Windows Vulkan installer follow-up
 

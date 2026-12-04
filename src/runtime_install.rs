@@ -5,6 +5,18 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+pub const ARCHIVE_FILE: &str = "riku-runtime.zip";
+pub const MANIFEST_FILE: &str = "riku-runtime-manifest.tsv";
+
+pub fn has_install_record(root: &std::path::Path) -> bool {
+    [ARCHIVE_FILE, MANIFEST_FILE].into_iter().any(|file| {
+        match std::fs::symlink_metadata(root.join(file)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => true, // Fail closed when a marker exists or its status is unavailable.
+        }
+    })
+}
+
 pub struct Package {
     pub id: &'static str,
     pub version: &'static str,
@@ -84,14 +96,14 @@ mod windows {
     use std::{
         fs::{self, File, OpenOptions},
         io::Read,
-        os::windows::{ffi::OsStrExt, process::CommandExt},
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
         path::Path,
         process::{Child, Command, Stdio},
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     use sha2::{Digest, Sha256};
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, MoveFileExW};
 
     use crate::engine_job::EngineJob;
 
@@ -134,8 +146,15 @@ mod windows {
         }
     }
 
-    fn verify(archive: &Path, package: &Package, cancel: &AtomicBool) -> Result<(), String> {
-        let mut file = File::open(archive).map_err(|error| error.to_string())?;
+    fn verify(archive: &Path, package: &Package, cancel: &AtomicBool) -> Result<File, String> {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(archive).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+            return Err("Archive is not a regular, unlinked file.".into());
+        }
+        // Share reads only while PowerShell consumes the verified bytes.
+        let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(archive)
+            .map_err(|error| error.to_string())?;
         if file.metadata().map_err(|error| error.to_string())?.len() != package.size {
             return Err("Runtime archive size does not match the catalog.".into());
         }
@@ -151,9 +170,9 @@ mod windows {
             hash.update(&buffer[..count]);
         }
         if total != package.size || format!("{:x}", hash.finalize()) != package.sha256 {
-            return Err("Runtime archive SHA-256 mismatch. Nothing was installed.".into());
+            return Err("Runtime archive SHA-256 mismatch.".into());
         }
-        Ok(())
+        Ok(file)
     }
 
     fn publish(from: &Path, to: &Path) -> Result<(), String> {
@@ -164,6 +183,28 @@ mod windows {
             return Err(format!("Cannot publish runtime without overwriting: {}", std::io::Error::last_os_error()));
         }
         Ok(())
+    }
+
+    fn powershell() -> Command {
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+    }
+
+    fn manifest(root: &Path, package: &Package, create: bool, cancel: &AtomicBool) -> Result<(), String> {
+        let _archive = verify(&root.join(ARCHIVE_FILE), package, cancel)?;
+        let mut command = powershell();
+        command.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("runtime_manifest.ps1")])
+            .env("RIKU_RUNTIME_STAGE", root).env("RIKU_RUNTIME_SHA256", package.sha256)
+            .env("RIKU_RUNTIME_MANIFEST_MODE", if create { "create" } else { "verify" })
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        run(&mut command, "Pinned runtime manifest validation", Duration::from_secs(60), cancel, || Ok(()))
+    }
+
+    pub(super) fn verify_installed(root: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        manifest(root, &PACKAGES[0], false, cancel).map_err(|error| format!(
+            "{error} The catalog runtime was not executed. Move the suspect runtime folder aside and reinstall from /runtime install vulkan."
+        ))
     }
 
     fn extract(archive: &Path, unpacked: &Path, diagnostics: &Path, cancel: &AtomicBool) -> Result<(), String> {
@@ -216,11 +257,12 @@ mod windows {
             } else { Ok(()) }
         })?;
         drop(curl);
-        verify(&archive, package, cancel)?;
+        let verified_archive = verify(&archive, package, cancel)?;
 
         let unpacked = stage.0.join("unpacked");
         fs::create_dir(&unpacked).map_err(|error| error.to_string())?;
         extract(&archive, &unpacked, &stage.0.join("extract.stderr"), cancel)?;
+        drop(verified_archive);
         check_cancel(cancel)?;
 
         let mut directories = vec![unpacked.clone()];
@@ -258,6 +300,9 @@ mod windows {
                 }
             }
         }
+        check_cancel(cancel)?;
+        publish(&archive, &binary_root.join(ARCHIVE_FILE))?;
+        manifest(binary_root, package, true, cancel)?;
         check_cancel(cancel)?;
         publish(binary_root, &destination)
     }
@@ -307,6 +352,13 @@ mod windows {
 #[cfg(all(windows, target_arch = "x86_64"))]
 use windows::install;
 
+pub fn verify_installed(root: &std::path::Path, cancel: &AtomicBool) -> Result<(), String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    { windows::verify_installed(root, cancel) }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    { let _ = (root, cancel); Err("Verified runtime packages require Windows x64.".into()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +376,33 @@ mod tests {
             .creation_flags(0x08000000)
             .output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn installed_manifest_is_derived_from_archive_and_rejects_dll_changes() {
+        use std::{os::windows::process::CommandExt, process::Command};
+
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let script = format!("$verifyManifest = {{\n{}\n}}\n{}",
+            include_str!("runtime_manifest.ps1"), include_str!("runtime_manifest_tests.ps1"));
+        let output = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x08000000)
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn_partial_records_do_not_downgrade_to_manual_trust() {
+        let root = crate::settings::TestRoot::new();
+        assert!(!has_install_record(&root.0));
+        std::fs::write(root.0.join(MANIFEST_FILE), b"fixture").unwrap();
+        assert!(has_install_record(&root.0));
+        std::fs::remove_file(root.0.join(MANIFEST_FILE)).unwrap();
+        std::fs::write(root.0.join(ARCHIVE_FILE), b"fixture").unwrap();
+        assert!(has_install_record(&root.0));
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Verify the installed Vulkan executable and DLLs against the pinned archive before execution. Require explicit session trust for manual runtimes.
+- Use verified model metadata and device memory for GPU layer estimates and model suggestions. Save runtime and GPU-layer mode in compatible portable settings.
+
 - Install the pinned Windows Vulkan runtime explicitly with bounded download, SHA-256 verification, safe extraction and non-overwriting publication.
 - Recommend conservative GPU layers on validated devices and allow one CPU retry after a failed accelerated startup before readiness.
 - Select and persist catalog models by ID, with two additional verified download entries and legacy settings migration.

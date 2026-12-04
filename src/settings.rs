@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{engine, inference::ReasoningMode};
+use crate::{engine, inference::ReasoningMode, runtime::Runtime};
 
 pub const FILE_NAME: &str = "riku-settings.json";
 const VERSION: u64 = 1;
@@ -55,10 +55,18 @@ fn portable_model_path(path: &Path) -> bool {
         && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RuntimePreference {
+    pub runtime: Runtime,
+    pub executable: Option<PathBuf>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub context: Option<u32>,
     pub gpu_layers: Option<u32>,
+    pub automatic_layers: Option<bool>,
+    pub runtime: Option<RuntimePreference>,
     pub reasoning: Option<ReasoningMode>,
     pub show_reasoning: Option<bool>,
     pub model: Option<SavedModel>,
@@ -85,6 +93,29 @@ impl Preferences {
         let show_reasoning = object.get("show_reasoning").map(|value| {
             value.as_bool().ok_or_else(|| invalid("invalid show_reasoning"))
         }).transpose()?;
+        let automatic_layers = object.get("gpu_mode").map(|mode| match mode.as_str() {
+            Some("auto") => Ok(true),
+            Some("manual") => Ok(false),
+            _ => Err(invalid("invalid GPU layer mode")),
+        }).transpose()?;
+        let runtime = object.get("runtime").map(|value| {
+            let bad_runtime = || invalid("invalid runtime selection");
+            let key = value["kind"].as_str().ok_or_else(bad_runtime)?;
+            let runtime = if key == "custom" { Runtime::Custom } else {
+                Runtime::from_command(key).filter(|runtime| runtime.key() == key).ok_or_else(bad_runtime)?
+            };
+            let executable = match value.get("executable") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.chars().any(char::is_control) && Path::new(path).is_absolute() => Some(PathBuf::from(path)),
+                _ => return Err(bad_runtime()),
+            };
+            if (runtime == Runtime::Custom && executable.is_none())
+                || (matches!(runtime, Runtime::Auto | Runtime::Cpu) && executable.is_some())
+            {
+                return Err(bad_runtime());
+            }
+            Ok(RuntimePreference { runtime, executable })
+        }).transpose()?;
         let model = object.get("model").map(|value| {
             let invalid_model = || invalid("invalid saved model path or kind");
             let path = value["path"].as_str()
@@ -107,6 +138,8 @@ impl Preferences {
         Ok(Self {
             context: number("context", engine::valid_context)?,
             gpu_layers: number("gpu_layers", engine::valid_layers)?,
+            automatic_layers,
+            runtime,
             reasoning,
             show_reasoning,
             model,
@@ -117,6 +150,15 @@ impl Preferences {
         let mut data = json!({"version": VERSION});
         if let Some(context) = self.context { data["context"] = json!(context); }
         if let Some(gpu_layers) = self.gpu_layers { data["gpu_layers"] = json!(gpu_layers); }
+        if let Some(automatic) = self.automatic_layers {
+            data["gpu_mode"] = json!(if automatic { "auto" } else { "manual" });
+        }
+        if let Some(runtime) = &self.runtime {
+            let executable = runtime.executable.as_ref().map(|path| {
+                path.to_str().ok_or_else(|| invalid("runtime executable path is not Unicode"))
+            }).transpose()?;
+            data["runtime"] = json!({"kind": runtime.runtime.key(), "executable": executable});
+        }
         if let Some(mode) = self.reasoning { data["reasoning"] = json!(mode.label().to_ascii_lowercase()); }
         if let Some(visible) = self.show_reasoning { data["show_reasoning"] = json!(visible); }
         if let Some(model) = &self.model {
@@ -236,6 +278,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_and_layer_mode_round_trip_without_trust() {
+        let root = TestRoot::new();
+        let executable = root.0.join("manual").join("llama-server.exe");
+        let preferences = Preferences {
+            runtime: Some(RuntimePreference { runtime: Runtime::Custom, executable: Some(executable) }),
+            gpu_layers: Some(13), automatic_layers: Some(true),
+            ..Preferences::default()
+        };
+        save(&root.0, &preferences, false).unwrap();
+        assert_eq!(load(&root.0).unwrap(), preferences);
+        let raw = fs::read_to_string(root.0.join(FILE_NAME)).unwrap();
+        assert!(!raw.contains("trust"));
+        let legacy = Preferences::parse(json!({"version":1,"gpu_layers":7})).unwrap();
+        assert_eq!(legacy.gpu_layers, Some(7));
+        assert_eq!(legacy.automatic_layers, None);
+        assert!(legacy.runtime.is_none());
+        assert!(Preferences::parse(json!({"version":1,"runtime":{"kind":"cuda","executable":"relative.exe"}})).is_err());
+        assert!(Preferences::parse(json!({"version":1,"gpu_mode":"guess"})).is_err());
+    }
+
+    #[test]
     fn legacy_catalog_settings_migrate_and_unknown_ids_fail_closed() {
         let legacy = json!({"version":1,"model":{"kind":"portable","path":"models/old.gguf","catalog":true}});
         let prefs = Preferences::parse(legacy.clone()).unwrap();
@@ -254,7 +317,7 @@ mod tests {
         assert_eq!(load(&root.0).unwrap(), Preferences::default());
         let preferences = Preferences {
             context: Some(4096), gpu_layers: Some(12), reasoning: Some(ReasoningMode::Fast),
-            show_reasoning: Some(true), model: None,
+            show_reasoning: Some(true), model: None, ..Preferences::default()
         };
         save(&root.0, &preferences, false).unwrap();
         assert_eq!(load(&root.0).unwrap(), preferences);

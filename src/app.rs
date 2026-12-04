@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crate::{catalog::{self, ModelSpec}, engine::{self, Manager}, hardware::{self, Hardware}, inference::{Backend, BenchmarkMode, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, runtime::{self, Runtime}, runtime_install::{self, Install}, settings::{self, Preferences, SavedModel}, setup::{self, Download}};
+use crate::{catalog::{self, ModelSpec}, engine::{self, Manager}, hardware::{self, Hardware}, inference::{Backend, BenchmarkMode, FinishReason, Job, ReasoningMode, Request, TokenMetrics, Turn, Update}, runtime::{self, Runtime}, runtime_install::{self, Install}, settings::{self, Preferences, RuntimePreference, SavedModel}, setup::{self, Download}};
 
 const INPUT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 100;
@@ -97,6 +97,12 @@ impl App {
     fn restore_preferences(&mut self, preferences: Preferences) {
         if let Some(context) = preferences.context { self.engine.config.profile.context = context; }
         if let Some(layers) = preferences.gpu_layers { self.engine.config.profile.gpu_layers = layers; }
+        self.engine.config.automatic_layers = preferences.automatic_layers.unwrap_or(preferences.gpu_layers.is_none());
+        if let Some(runtime) = preferences.runtime {
+            self.engine.config.runtime = runtime.runtime;
+            self.engine.config.binary = runtime.executable.unwrap_or_else(|| runtime.runtime.bundled_path(&engine::package_root()));
+            self.engine.config.clear_runtime_trust();
+        }
         self.reasoning_mode = preferences.reasoning.unwrap_or_default();
         self.show_reasoning = preferences.show_reasoning.unwrap_or_default();
         if let Some(model) = preferences.model {
@@ -125,6 +131,10 @@ impl App {
             if self.engine.running() { return Err("Stop the managed engine before resetting settings.".into()); }
             settings::save(root, &Preferences::default(), true).map_err(|e| format!("Settings reset failed: {e}"))?;
             self.apply_cpu_profile(None);
+            self.engine.config.automatic_layers = true;
+            self.engine.config.runtime = Runtime::Cpu;
+            self.engine.config.binary = Runtime::Cpu.bundled_path(&engine::package_root());
+            self.engine.config.clear_runtime_trust();
             self.engine.config.model = None;
             self.reasoning_mode = ReasoningMode::Auto;
             self.show_reasoning = false;
@@ -135,9 +145,18 @@ impl App {
         let model = self.engine.config.model.as_deref()
             .map(|path| SavedModel::from_selection(root, path, catalog_id)).transpose()
             .map_err(|e| format!("Cannot save selected model path: {e}"))?;
+        let runtime = self.engine.config.runtime;
+        let selected = &self.engine.config.binary;
+        let executable = if runtime == Runtime::Custom || selected != &runtime.bundled_path(&engine::package_root()) {
+            Some(if selected.is_absolute() { selected.clone() } else {
+                std::path::absolute(selected).map_err(|error| format!("Cannot save runtime path: {error}"))?
+            })
+        } else { None };
         let preferences = Preferences {
             context: Some(self.engine.config.profile.context),
             gpu_layers: Some(self.engine.config.profile.gpu_layers),
+            automatic_layers: Some(self.engine.config.automatic_layers),
+            runtime: Some(RuntimePreference { runtime, executable }),
             reasoning: Some(self.reasoning_mode),
             show_reasoning: Some(self.show_reasoning),
             model,
@@ -236,9 +255,19 @@ impl App {
             "/runtime" => {
                 let active = self.engine.active_runtime().unwrap_or("no managed engine ready");
                 self.log(MessageKind::Info, format!(
-                    "Selected: {} · active: {active}\n{}\n/runtime auto | /runtime cpu | /runtime cuda [PATH] | /runtime vulkan [PATH] | /runtime hip [PATH]",
+                    "Selected: {} · active: {active}\n{}\n/runtime trust (manual binaries) | /runtime auto | /runtime cpu | /runtime cuda [PATH] | /runtime vulkan [PATH] | /runtime hip [PATH]",
                     self.engine.config.runtime.label(), runtime::inventory(&engine::package_root()),
                 ));
+            }
+            "/runtime trust" => {
+                if self.engine.running() {
+                    self.log(MessageKind::Warning, "Stop the engine before trusting a manual runtime.");
+                } else {
+                    match self.engine.config.trust_selected_runtime() {
+                        Ok(()) => self.log(MessageKind::Info, "Selected manual runtime explicitly trusted for this session. Trust its executable and adjacent DLLs."),
+                        Err(error) => self.log(MessageKind::Warning, error),
+                    }
+                }
             }
             "/runtime packages" => self.log(MessageKind::Info, format!("{}\nTo approve download and installation: /runtime install vulkan", runtime_install::summary())),
             _ if input.starts_with("/runtime install ") => self.install_runtime(&input["/runtime install ".len()..]),
@@ -275,13 +304,14 @@ impl App {
             _ if input.starts_with("/models select ") => self.setup_use(&input["/models select ".len()..], true),
             "/models" => {
                 let folder = self.models_folder();
-                let recommended = catalog::recommend(Hardware::detect().available_ram);
+                let recommended = catalog::recommend(Hardware::detect().available_ram, self.engine.gpu_memory());
                 self.log(MessageKind::Info, format!(
-                    "{}\n\n{}\nMemory-based suggestion: {}. Quality has not been compared.\n/models select ID [PATH] | /setup download ID\n{}",
-                    catalog::summary(), catalog::installed(&folder), recommended.id, engine::discover_models(),
+                    "{}\n\n{}\nMemory-based suggestion: {} ({}). Quality has not been compared.\n/models select ID [PATH] | /setup download ID\n{}",
+                    catalog::summary(), catalog::installed(&folder), recommended.id,
+                    if self.engine.gpu_memory().is_some() { "includes verified pre-load GPU capacity" } else { "RAM only; no verified GPU capacity" }, engine::discover_models(),
                 ));
             }
-            "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu N | /engine threads N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
+            "/engine" | "/engine status" => self.log(MessageKind::Info, format!("{} | {}\n/engine exe PATH | /engine gguf PATH | /engine auto | /engine ctx N | /engine gpu auto|N | /engine threads N | /engine start | /engine stop", self.engine.status(), self.engine.config.summary())),
             _ if input.starts_with("/engine ") => self.engine_command(&input[8..]),
             "/benchmark cold" => self.benchmark(BenchmarkMode::Cold),
             "/benchmark warm" => self.benchmark(BenchmarkMode::Warm),
@@ -407,12 +437,12 @@ impl App {
             return;
         }
         self.engine.config.runtime = runtime;
-        self.engine.config.automatic_layers = runtime == Runtime::Auto;
+        if runtime != Runtime::Auto { self.engine.config.clear_runtime_trust(); }
         self.engine.config.binary = if path.as_os_str().is_empty() {
             runtime.bundled_path(&engine::package_root())
         } else { path };
         self.log(MessageKind::Info, format!(
-            "{} selected for the session. A verified device is required. Auto estimates layers; /engine gpu N overrides them.",
+            "{} selected for the session. Select /engine gpu auto or /engine gpu N. A manual runtime needs /runtime trust.",
             runtime.label(),
         ));
     }
@@ -449,7 +479,7 @@ impl App {
 
     fn setup_guide(&mut self) {
         let hardware = Hardware::detect();
-        let model = catalog::recommend(hardware.available_ram);
+        let model = catalog::recommend(hardware.available_ram, self.engine.gpu_memory());
         let suggestion = if self.models_folder().join(model.file_name).is_file() {
             format!("Verify the existing suggested model: /models select {}", model.id)
         } else {
@@ -535,6 +565,7 @@ impl App {
     }
 
     fn start_engine(&mut self) -> Result<String, String> {
+        self.engine.config.catalog_model = self.selected_catalog();
         self.engine.start()?;
         self.managed_request_sent = false;
         self.backend = Backend::Native;
@@ -575,8 +606,9 @@ impl App {
                 else {
                     self.engine.config.binary = path;
                     self.engine.config.runtime = Runtime::Custom;
+                    self.engine.config.clear_runtime_trust();
                     self.engine.config.automatic_layers = false;
-                    Ok("Executable selected. Only start trusted binaries.".into())
+                    Ok("Executable selected. Review its executable and DLLs before using /runtime trust.".into())
                 }
             }
             _ if command.starts_with("gguf ") => {
@@ -590,6 +622,10 @@ impl App {
                 }
             }
             _ if command.starts_with("ctx ") => self.engine.config.set_context(&command[4..]).map(|_| "Context updated.".into()),
+            "gpu auto" => {
+                self.engine.config.automatic_layers = true;
+                Ok("Automatic GPU layers enabled. Verified device and catalog metadata are required.".into())
+            }
             _ if command.starts_with("gpu ") => self.engine.config.set_layers(&command[4..]).map(|_| "GPU layer preference updated. An accelerated runtime must be selected and verified.".into()),
             _ if command.starts_with("threads ") => {
                 match command[8..].parse::<u32>() {
@@ -864,7 +900,7 @@ mod tests {
         send(&mut first, "/settings save");
         let saved = std::fs::read_to_string(root.0.join(settings::FILE_NAME)).unwrap();
         assert!(!saved.contains("private-"));
-        assert!(!saved.contains("runtime-selected-only.exe"));
+        assert!(saved.contains("runtime-selected-only.exe"));
         assert!(!saved.contains("api_key"));
         assert!(saved.contains("\"kind\": \"portable\""));
 
@@ -872,6 +908,8 @@ mod tests {
         assert_eq!(restored.engine.config.model.as_ref(), Some(&model));
         assert_eq!(restored.engine.config.profile.context, 4096);
         assert_eq!(restored.engine.config.profile.gpu_layers, 12);
+        assert!(!restored.engine.config.automatic_layers);
+        assert_eq!(restored.engine.config.runtime, Runtime::Custom);
         assert_eq!(restored.reasoning_mode, ReasoningMode::Deep);
         assert!(restored.show_reasoning);
         assert_eq!(restored.backend, Backend::Native);

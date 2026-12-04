@@ -37,6 +37,13 @@ impl Runtime {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::Cpu => "cpu", Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan", Self::Hip => "hip", Self::Custom => "custom",
+        }
+    }
+
     pub fn bundled_path(self, root: &Path) -> PathBuf {
         let folder = match self {
             Self::Cpu | Self::Auto | Self::Custom => "engine",
@@ -91,30 +98,49 @@ pub fn select_device(runtime: Runtime, output: &str) -> Option<Device> {
         .max_by_key(|device| device.free_mib)
 }
 
-pub fn recommended_layers(device: &Device, adapters: &[crate::hardware::Adapter], ram: Option<u64>, model_bytes: u64) -> u32 {
-    const GIB: u64 = 1 << 30;
+const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuMemory {
+    Dedicated(u64),
+    Uma(u64),
+}
+
+pub fn usable_gpu_memory(device: &Device, adapters: &[crate::hardware::Adapter]) -> Option<GpuMemory> {
     let normalized = |text: &str| text.chars().filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase()).collect::<String>();
     let device_name = normalized(&device.description);
-    if device_name.len() < 8 { return 0; }
+    if device_name.len() < 8 { return None; }
     let mut matches = adapters.iter().filter(|adapter| {
         let model = normalized(&adapter.model);
         model.len() >= 8 && (model == device_name || device_name.starts_with(&model))
     });
-    let Some(adapter) = matches.next() else { return 0; };
-    if matches.next().is_some() { return 0; }
-    let Some(free) = device.free_mib.filter(|&mib| mib > 0).map(|mib| mib.saturating_mul(1 << 20)) else { return 0; };
-    match adapter.unified_memory {
-        Some(true) if ram.is_some_and(|ram| ram >= model_bytes.saturating_add(3 * GIB))
-            && free >= 2 * GIB => 2,
-        Some(false) => {
-            let available = free.min(adapter.dedicated.unwrap_or(0));
-            if available >= model_bytes.saturating_add(2 * GIB) { 8 }
-            else if available >= (model_bytes / 2).saturating_add(2 * GIB) { 4 }
-            else { 0 }
-        }
-        _ => 0,
+    let adapter = matches.next()?;
+    if matches.next().is_some() { return None; }
+    let free = device.free_mib.filter(|&mib| mib > 0)?.saturating_mul(1 << 20);
+    match adapter.unified_memory? {
+        true => Some(GpuMemory::Uma(free)),
+        false => Some(GpuMemory::Dedicated(free.min(adapter.dedicated?))),
     }
+}
+
+pub fn recommended_layers(memory: Option<GpuMemory>, ram: Option<u64>, model: Option<&crate::catalog::ModelSpec>, context: u32) -> u32 {
+    let (Some(memory), Some(ram), Some(model)) = (memory, ram, model) else { return 0; };
+    let blocks = u64::from(model.blocks);
+    if blocks == 0 || ram < model.estimated_bytes.saturating_add(GIB) { return 0; }
+    // Estimates only: reserve runtime/context memory, then pad the model's
+    // average bytes per repeating block. Never request an extra output layer.
+    let context_reserve = u64::from(context).saturating_mul(128 * 1024);
+    let available = match memory {
+        GpuMemory::Dedicated(free) => free.saturating_sub(2 * GIB + context_reserve),
+        GpuMemory::Uma(free) => {
+            let ram_spare = ram.saturating_sub(model.estimated_bytes.saturating_add(3 * GIB + context_reserve));
+            free.saturating_sub(GIB).min(ram_spare) / 2
+        }
+    };
+    let per_block = model.estimated_bytes.div_ceil(blocks).saturating_mul(5).div_ceil(4);
+    if per_block == 0 { return 0; }
+    (available / per_block).min(blocks) as u32
 }
 
 pub fn reported_gpu_layers(line: &str) -> Option<u32> {
@@ -156,14 +182,22 @@ mod tests {
         use crate::hardware::Adapter;
         let device = Device { family: Runtime::Vulkan, id: "Vulkan0".into(), description: "AMD Radeon Vega 8".into(), free_mib: Some(8192) };
         let mut adapters = vec![Adapter { model: device.description.clone(), shared: Some(8 << 30), unified_memory: Some(true), ..Adapter::default() }];
-        assert_eq!(recommended_layers(&device, &adapters, Some(3 << 30), 2 << 30), 0);
-        assert_eq!(recommended_layers(&device, &adapters, Some(6 << 30), 2 << 30), 2);
+        use crate::catalog::{CODER, LIGHT};
+        let uma = usable_gpu_memory(&device, &adapters);
+        assert_eq!(uma, Some(GpuMemory::Uma(8 << 30)));
+        assert_eq!(recommended_layers(uma, Some(3 << 30), Some(LIGHT), 1024), 0);
+        let uma_layers = recommended_layers(uma, Some(6 << 30), Some(LIGHT), 1024);
+        assert!(uma_layers > 0 && uma_layers < LIGHT.blocks);
         adapters[0].unified_memory = Some(false);
-        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 0);
+        assert!(usable_gpu_memory(&device, &adapters).is_none());
         adapters[0].dedicated = Some(8 << 30);
-        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 8);
+        let vram = usable_gpu_memory(&device, &adapters);
+        let layers = recommended_layers(vram, Some(16 << 30), Some(CODER), 1024);
+        assert!(layers > 8 && layers <= CODER.blocks);
+        assert!(recommended_layers(vram, Some(16 << 30), Some(CODER), 32768) < layers);
+        assert_eq!(recommended_layers(vram, Some(16 << 30), None, 1024), 0);
         adapters.push(Adapter { model: device.description.clone(), ..Adapter::default() });
-        assert_eq!(recommended_layers(&device, &adapters, None, 2 << 30), 0);
+        assert!(usable_gpu_memory(&device, &adapters).is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{catalog, hardware::{Hardware, Profile}, runtime::{self, Device, Runtime}};
+use crate::{catalog, hardware::{Hardware, Profile}, runtime::{self, Device, GpuMemory, Runtime}, runtime_install};
 #[cfg(windows)]
 use crate::engine_job::EngineJob;
 
@@ -27,6 +27,8 @@ pub struct Config {
     pub profile: Profile,
     pub runtime: Runtime,
     pub automatic_layers: bool,
+    pub catalog_model: Option<&'static catalog::ModelSpec>,
+    trusted_manual: Option<PathBuf>,
     pub threads: u32,
 }
 
@@ -38,7 +40,9 @@ impl Config {
             model: None,
             profile: hardware.recommend(catalog::DEFAULT.estimated_bytes),
             runtime: Runtime::Cpu,
-            automatic_layers: false,
+            automatic_layers: true,
+            catalog_model: None,
+            trusted_manual: None,
             threads: hardware.recommended_threads() as u32,
         }
     }
@@ -62,12 +66,58 @@ impl Config {
         Ok(())
     }
 
+    pub fn trust_selected_runtime(&mut self) -> Result<(), String> {
+        if matches!(self.runtime, Runtime::Cpu | Runtime::Auto) {
+            return Err("Select a trusted manual runtime before using /runtime trust.".into());
+        }
+        let binary = validate_runtime(&self.binary)?;
+        if catalog_root(&self.binary).or_else(|| catalog_root(&binary)).is_some() {
+            return Err("Catalog Vulkan requires the pinned archive and a valid manifest. Reinstall it or select a manual runtime outside the catalog directory.".into());
+        }
+        self.trusted_manual = Some(binary);
+        Ok(())
+    }
+
+    pub fn clear_runtime_trust(&mut self) { self.trusted_manual = None; }
+
     fn validate_model(&self) -> Result<PathBuf, String> {
         let model = self.model.as_ref().ok_or("Select a model with /setup use, /setup use PATH, or /engine gguf PATH.")?;
         let model = fs::canonicalize(model).map_err(|e| format!("Model unavailable: {e}"))?;
         validate_gguf(&model)?;
         Ok(model)
     }
+}
+
+fn catalog_root(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?.canonicalize().ok()?;
+    let slot = Runtime::Vulkan.bundled_path(&package_root());
+    let reserved = slot.parent().and_then(|folder| folder.canonicalize().ok());
+    if reserved.as_ref() == Some(&parent) || runtime_install::has_install_record(&parent) { Some(parent) } else { None }
+}
+
+fn authorized_runtime(config: &Config, path: &Path, cpu: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let binary = validate_runtime(path)?;
+    if let Some(root) = catalog_root(path).or_else(|| catalog_root(&binary)) {
+        if binary.parent() != Some(root.as_path()) {
+            return Err("Catalog runtime executable resolves outside its verified installation.".into());
+        }
+        runtime_install::verify_installed(&root, cancel)?;
+    } else if !manual_or_bundled_allowed(&binary, packaged_cpu(cpu).as_deref(), config.trusted_manual.as_deref()) {
+        return Err("Manual runtime requires explicit trust. Select it, then use /runtime trust for this session.".into());
+    }
+    Ok(binary)
+}
+
+fn packaged_cpu(path: &Path) -> Option<PathBuf> {
+    let root = path.parent()?.parent()?.canonicalize().ok()?;
+    let expected = Runtime::Cpu.bundled_path(&root);
+    let actual = validate_runtime(&expected).ok()?;
+    // Do not implicitly trust a package slot redirected through a link.
+    (actual == expected).then_some(actual)
+}
+
+fn manual_or_bundled_allowed(binary: &Path, cpu: Option<&Path>, trusted: Option<&Path>) -> bool {
+    cpu == Some(binary) || trusted == Some(binary)
 }
 
 fn validate_runtime(path: &Path) -> Result<PathBuf, String> {
@@ -132,7 +182,7 @@ pub struct Connection {
 #[derive(PartialEq, Eq)]
 enum State { Stopped, Starting, Ready(Connection), Stopping, Failed }
 
-enum Event { Ready(Connection, Duration, String), Diagnostic(String), End(Result<(), String>) }
+enum Event { Ready(Connection, Duration, String, Option<GpuMemory>), Diagnostic(String), End(Result<(), String>) }
 
 struct Task {
     cancel: Arc<AtomicBool>,
@@ -153,11 +203,12 @@ pub struct Manager {
     started: Option<Instant>,
     active_runtime: Option<String>,
     model_loading: Option<Duration>,
+    gpu_memory: Option<GpuMemory>,
 }
 
 impl Manager {
     pub fn new() -> Self {
-        Self { config: Config::new(), state: State::Stopped, task: None, started: None, active_runtime: None, model_loading: None }
+        Self { config: Config::new(), state: State::Stopped, task: None, started: None, active_runtime: None, model_loading: None, gpu_memory: None }
     }
 
     pub fn running(&self) -> bool { self.task.is_some() }
@@ -168,6 +219,7 @@ impl Manager {
 
     pub fn active_runtime(&self) -> Option<&str> { self.active_runtime.as_deref() }
     pub fn model_loading(&self) -> Option<Duration> { self.model_loading }
+    pub fn gpu_memory(&self) -> Option<GpuMemory> { self.gpu_memory }
 
     pub fn status(&self) -> String {
         match &self.state {
@@ -202,6 +254,7 @@ impl Manager {
             self.state = State::Stopping;
             self.active_runtime = None;
             self.model_loading = None;
+            self.gpu_memory = None;
             true
         } else { false }
     }
@@ -209,11 +262,12 @@ impl Manager {
     pub fn tick(&mut self) -> Option<Result<String, String>> {
         let task = self.task.as_ref()?;
         match task.rx.try_recv() {
-            Ok(Event::Ready(connection, elapsed, runtime)) if self.state == State::Starting => {
+            Ok(Event::Ready(connection, elapsed, runtime, gpu_memory)) if self.state == State::Starting => {
                 let port = connection.port;
                 self.state = State::Ready(connection);
                 self.active_runtime = Some(runtime.clone());
                 self.model_loading = Some(elapsed);
+                self.gpu_memory = gpu_memory;
                 Some(Ok(format!("Model loaded in {:.1}s. Authenticated local server ready on 127.0.0.1:{port}. {runtime}.", elapsed.as_secs_f32())))
             }
             Ok(Event::Ready(..)) | Err(TryRecvError::Empty) => None,
@@ -222,6 +276,7 @@ impl Manager {
                 self.task.take();
                 self.active_runtime = None;
                 self.model_loading = None;
+                self.gpu_memory = None;
                 self.state = if result.is_ok() { State::Stopped } else { State::Failed };
                 Some(result.map(|_| "Managed engine stopped.".into()))
             }
@@ -229,6 +284,7 @@ impl Manager {
                 self.task.take();
                 self.active_runtime = None;
                 self.model_loading = None;
+                self.gpu_memory = None;
                 self.state = State::Failed;
                 Some(Err("Engine worker ended unexpectedly.".into()))
             }
@@ -288,11 +344,13 @@ struct LaunchPlan {
     device: Option<Device>,
     layers: u32,
     diagnostic: Option<String>,
+    gpu_memory: Option<GpuMemory>,
 }
 
 fn run_attempt(config: &Config, model: &Path, plan: &LaunchPlan, cancel: &AtomicBool, tx: &mpsc::Sender<Event>, attempt: &mut AttemptState) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) { return Ok(()); }
-    let binary = &plan.binary;
+    let cpu = Runtime::Cpu.bundled_path(&package_root());
+    let binary = authorized_runtime(config, &plan.binary, &cpu, cancel)?;
     let device = plan.device.as_ref();
     if let Some(reason) = &plan.diagnostic {
         let _ = tx.send(Event::Diagnostic(format!("{reason} Using bundled CPU for this launch. GPU preferences are unchanged.")));
@@ -314,7 +372,7 @@ fn run_attempt(config: &Config, model: &Path, plan: &LaunchPlan, cancel: &Atomic
     #[cfg(windows)]
     let job = {
         let job = EngineJob::new().map_err(|e| format!("Cannot create Windows engine job: {e}"))?;
-        if !runtime_preflight(binary, cancel, &job)? {
+        if !runtime_preflight(&binary, cancel, &job)? {
             return Ok(());
         }
         job
@@ -325,7 +383,7 @@ fn run_attempt(config: &Config, model: &Path, plan: &LaunchPlan, cancel: &Atomic
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Cannot reserve local port: {e}"))?;
     let port = reservation.local_addr().map_err(|e| e.to_string())?.port();
     let api_key = new_api_key().map_err(|error| format!("Cannot generate a local engine API key: {error}"))?;
-    let mut command = Command::new(binary);
+    let mut command = Command::new(&binary);
     command.env("LLAMA_API_KEY", api_key.as_ref()).env_remove("LLAMA_ARG_API_KEY_FILE");
     command.arg("-m").arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string(),
@@ -381,7 +439,7 @@ fn run_attempt(config: &Config, model: &Path, plan: &LaunchPlan, cancel: &Atomic
                 let elapsed = started.elapsed();
                 let layers = offload_report.as_ref().and_then(|report| report.recv_timeout(Duration::from_millis(75)).ok());
                 let runtime = runtime::active_label(device, layers);
-                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, elapsed, runtime)).is_err() { return Ok(()); }
+                if tx.send(Event::Ready(Connection { port, api_key: api_key.clone() }, elapsed, runtime, plan.gpu_memory)).is_err() { return Ok(()); }
             }
         }
         let wait = if attempt.ready {
@@ -400,33 +458,57 @@ fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool) -> Res
         }
         let root = package_root();
         let canonical_root = root.canonicalize().map_err(|error| format!("Cannot locate packaged runtimes: {error}"))?;
-        let model_bytes = crate::hardware::model_size(config.model.as_deref());
         let hardware = Hardware::detect();
         let adapters = crate::hardware::detected_adapters();
         let order = if adapters.iter().any(|adapter| adapter.vendor_id == 0x10de) {
             [Runtime::Cuda, Runtime::Vulkan]
         } else { [Runtime::Vulkan, Runtime::Cuda] };
+        let mut verified_memory = None;
         for family in order {
             if cancel.load(Ordering::Relaxed) { return Err("Engine startup cancelled.".into()); }
             let candidate = family.bundled_path(&canonical_root);
-            let Ok(binary) = validate_runtime(&candidate) else { continue; };
+            let binary = match authorized_runtime(config, &candidate, cpu_path, cancel) {
+                Ok(binary) => binary,
+                Err(_) => continue,
+            };
             if binary != candidate { continue; } // Auto only trusts the canonical package slot.
             let Ok(device) = probe_devices(&binary, family, cancel) else { continue; };
+            let gpu_memory = runtime::usable_gpu_memory(&device, &adapters);
+            if let Some(memory) = gpu_memory {
+                verified_memory = match (verified_memory, memory) {
+                    (Some(GpuMemory::Dedicated(previous)), GpuMemory::Dedicated(current)) => Some(GpuMemory::Dedicated(previous.max(current))),
+                    (Some(previous @ GpuMemory::Dedicated(_)), GpuMemory::Uma(_)) => Some(previous),
+                    _ => Some(memory),
+                };
+            }
             let layers = if config.automatic_layers {
-                runtime::recommended_layers(&device, &adapters, hardware.available_ram, model_bytes)
+                runtime::recommended_layers(gpu_memory, hardware.available_ram, config.catalog_model, config.profile.context)
             } else { config.profile.gpu_layers };
             if layers > 0 {
-                return Ok(LaunchPlan { binary, device: Some(device), layers, diagnostic: None });
+                return Ok(LaunchPlan { binary, device: Some(device), layers, diagnostic: None, gpu_memory });
             }
         }
-        return cpu_fallback(cpu_path, "Auto found no compatible device with sufficient verified memory and topology for offload.".into());
+        let mut plan = cpu_fallback(cpu_path, "Auto found no trusted compatible runtime with enough verified memory and model metadata for offload.".into())?;
+        plan.gpu_memory = verified_memory;
+        return Ok(plan);
     }
-    if config.runtime.should_probe(config.profile.gpu_layers) {
-        let accelerated = validate_runtime(&config.binary).and_then(|binary| {
+    if config.runtime.should_probe(if config.automatic_layers { 1 } else { config.profile.gpu_layers }) {
+        let accelerated = authorized_runtime(config, &config.binary, cpu_path, cancel).and_then(|binary| {
             probe_devices(&binary, config.runtime, cancel).map(|device| (binary, device))
         });
         match accelerated {
-            Ok((binary, device)) => return Ok(LaunchPlan { binary, device: Some(device), layers: config.profile.gpu_layers, diagnostic: None }),
+            Ok((binary, device)) => {
+                let gpu_memory = runtime::usable_gpu_memory(&device, &crate::hardware::detected_adapters());
+                let layers = if config.automatic_layers {
+                    runtime::recommended_layers(gpu_memory, Hardware::detect().available_ram, config.catalog_model, config.profile.context)
+                } else { config.profile.gpu_layers };
+                if layers == 0 {
+                    let mut plan = cpu_fallback(cpu_path, "No automatic offload fits the verified device and model metadata.".into())?;
+                    plan.gpu_memory = gpu_memory;
+                    return Ok(plan);
+                }
+                return Ok(LaunchPlan { binary, device: Some(device), layers, diagnostic: None, gpu_memory });
+            }
             Err(error) if !cancel.load(Ordering::Relaxed) => return cpu_fallback(cpu_path, error),
             Err(error) => return Err(error),
         }
@@ -434,12 +516,12 @@ fn prepare_runtime(config: &Config, cpu_path: &Path, cancel: &AtomicBool) -> Res
     if matches!(config.runtime, Runtime::Cuda | Runtime::Vulkan | Runtime::Hip) {
         return cpu_fallback(cpu_path, "GPU layers are set to zero.".into());
     }
-    Ok(LaunchPlan { binary: validate_runtime(&config.binary)?, device: None, layers: 0, diagnostic: None })
+    Ok(LaunchPlan { binary: authorized_runtime(config, &config.binary, cpu_path, cancel)?, device: None, layers: 0, diagnostic: None, gpu_memory: None })
 }
 
 fn cpu_fallback(cpu_path: &Path, reason: String) -> Result<LaunchPlan, String> {
     let binary = validate_runtime(cpu_path).map_err(|error| format!("{reason} Bundled CPU fallback unavailable: {error}"))?;
-    Ok(LaunchPlan { binary, device: None, layers: 0, diagnostic: Some(reason) })
+    Ok(LaunchPlan { binary, device: None, layers: 0, diagnostic: Some(reason), gpu_memory: None })
 }
 
 fn probe_devices(binary: &Path, requested: Runtime, cancel: &AtomicBool) -> Result<Device, String> {
@@ -836,12 +918,23 @@ mod tests {
         config.runtime = Runtime::Cuda;
         config.binary = Runtime::Cuda.bundled_path(&root.0);
         config.profile.gpu_layers = 20;
+        config.automatic_layers = false;
         let cancel = AtomicBool::new(false);
         let plan = prepare_runtime(&config, &fallback, &cancel).unwrap();
         assert_eq!(plan.binary, fallback.canonicalize().unwrap());
         assert!(plan.device.is_none() && plan.diagnostic.is_some());
         assert_eq!(plan.layers, 0);
         assert_eq!(config.profile.gpu_layers, 20);
+    }
+
+    #[test]
+    fn executable_name_and_location_do_not_grant_manual_trust() {
+        let manual = Path::new("manual/llama-server.exe");
+        let cpu = Path::new("engine/llama-server.exe");
+        assert!(!manual_or_bundled_allowed(manual, Some(cpu), None));
+        assert!(!manual_or_bundled_allowed(manual, Some(cpu), Some(Path::new("elsewhere/llama-server.exe"))));
+        assert!(manual_or_bundled_allowed(manual, Some(cpu), Some(manual)));
+        assert!(manual_or_bundled_allowed(cpu, Some(cpu), None));
     }
 
     #[test]
